@@ -1014,11 +1014,19 @@ async def ingest(request: Request, caller: dict):
     project_dir = _str(f.get("project_dir"), "file.project_dir", PROJECT_DIR_RE)
     jsonl_path = _str(f.get("jsonl_path"), "file.jsonl_path")
     source = f.get("source", "claude")
-    if source not in ("claude", "codex") or (source == "codex" and not project_dir.startswith("codex-")):
+    if source not in ("claude", "codex", "agy") or (source == "codex" and not project_dir.startswith("codex-")):
         raise HTTPError(400, "invalid_request", field="file.source")
     kind = f.get("kind")
     if kind not in ("main", "subagent"):
         raise HTTPError(400, "invalid_request", field="file.kind")
+    if source == "agy":
+        if (f.get("source_format") != sessions_parse.AGY_FORMAT or kind != "main"
+                or not sessions_parse.AGY_UUID_RE.fullmatch(session_id)
+                or project_dir != "agy-" + session_id or jsonl_path != "agy:" + session_id):
+            raise HTTPError(400, "invalid_request", field="file.source_format/namespace")
+    elif (project_dir.startswith("agy-") or jsonl_path.startswith("agy:")
+          or f.get("source_format") == sessions_parse.AGY_FORMAT):
+        raise HTTPError(400, "invalid_request", field="file.source")
     agent_id = None
     if kind == "subagent":
         # Client contract (S3): a subagent file carries the PARENT's session id
@@ -1063,6 +1071,11 @@ async def ingest(request: Request, caller: dict):
         # What is archived and parsed is the canonical serialisation of exactly the
         # records the detector scanned (see _scan_segment), never the raw lines.
         canonical = scan["canonical"]
+        try:
+            async with _segment_slot(caller):
+                await _run_bounded(sessions_parse.validate_source_records, canonical, source)
+        except sessions_parse.AgyValidationError as exc:
+            raise HTTPError(422, "invalid_agy_record", lines=exc.lines) from None
         payload = "".join(line + "\n" for line in canonical).encode("utf-8")
         if len(payload) > sessions_archive.MAX_CHUNK_OUTPUT:
             raise HTTPError(413, "too_large")
@@ -1100,6 +1113,16 @@ async def ingest(request: Request, caller: dict):
 
         async with _segment_slot(caller):
             previous = [c for c in seg_chunks if c["offset"] < offset]
+            agy_last_step_idx = None
+            if source == "agy":
+                try:
+                    agy_last_step_idx = await _run_bounded(
+                        sessions_parse.validate_agy_segment, canonical, session_id, offset,
+                        cwd_candidates=(existing or {}).get("cwd_candidates"),
+                        last_step_idx=previous[-1].get("agy_last_step_idx", -1) if previous else -1)
+                except sessions_parse.AgyValidationError as exc:
+                    _COUNTERS["rejected_lines"] += len(exc.lines)
+                    raise HTTPError(422, "invalid_agy_record", lines=exc.lines) from None
             parsed = await _run_bounded(
                 sessions_parse.parse_lines, session_key, kind, canonical, offset, host=host,
                 session_id=session_id, agent_id=agent_id,
@@ -1164,6 +1187,8 @@ async def ingest(request: Request, caller: dict):
         }
         if parsed.get("codex_state") is not None:
             entry["codex_state"] = parsed["codex_state"]
+        if agy_last_step_idx is not None:
+            entry["agy_last_step_idx"] = agy_last_step_idx
         if agent_id is not None:
             entry["agent_id"] = agent_id
         seg_chunks.append(entry)
@@ -1193,7 +1218,7 @@ async def ingest(request: Request, caller: dict):
                 "text_message_count": sum(c["text_messages"] for c in seg_chunks),
                 "has_subagents": bool((existing or {}).get("has_subagents")),
                 "archived": all_archived,
-                "archive_complete": all_archived and not any(c["tombstones"] for c in seg_chunks),
+                "archive_complete": source != "agy" and all_archived and not any(c["tombstones"] for c in seg_chunks),
                 "archive_generation": generation,
                 "archive_bytes": sum(c["bytes"] for c in seg_chunks if c.get("archived")),
                 "archive_chunks": seg_chunks + others,
@@ -1222,6 +1247,7 @@ async def blob(request: Request, caller: dict):
     if not isinstance(content, str):
         raise HTTPError(400, "invalid_request", field="content")
     src, seq, term = await _owned_session(session_key, caller)
+    _refuse_agy_archive(src)
     version = src.get("redact_version") or session_redact.RULESET_VERSION
     if _SURROGATE_RE.search(content):
         # Not encodable as UTF-8: what would be stored is not what was scanned.
@@ -1308,7 +1334,15 @@ async def preview(request: Request, caller: dict):
         raise HTTPError(501, "not_implemented")
     session_key = _session_key_param(request.query_params.get("session_key"))
     q = request.query_params.get("q", "")
-    return await _call_search(sessions_search.preview, be, session_key, q, caller)
+    source_format = request.query_params.get("source_format")
+    if source_format is None:
+        return await _call_search(sessions_search.preview, be, session_key, q, caller)
+    return await _call_search(sessions_search.preview, be, session_key, q, caller, source_format)
+
+
+def _refuse_agy_archive(src: dict) -> None:
+    if sessions_parse.is_agy_session(src):
+        raise HTTPError(409, "unsupported_source")
 
 
 async def _mark_incomplete(src: dict, seq, term) -> None:
@@ -1369,6 +1403,7 @@ async def archive(request: Request, caller: dict):
     got = await _get_session(session_key)
     if got is None or _is_purged_doc(got[0]):
         raise HTTPError(404, "not_found")
+    _refuse_agy_archive(got[0])
     data = await _download_segments(*got)
     return Response(data, media_type="application/x-ndjson",
                     headers={"X-Archive-Sha256": hashlib.sha256(data).hexdigest()})
@@ -1380,6 +1415,7 @@ async def archive_tool_results(request: Request, caller: dict):
     if got is None or _is_purged_doc(got[0]):
         raise HTTPError(404, "not_found")
     src = got[0]
+    _refuse_agy_archive(src)
     entries = _blob_entries(src.get("archive_chunks"))
     backend = _archive_backend() if entries else None
     if len(entries) > TOOL_RESULTS_MAX_FILES:
@@ -1465,7 +1501,8 @@ async def status(request: Request, caller: dict):
     out = {"schema": {"session": SCHEMA_SESSION, "message": SCHEMA_MESSAGE},
            "redact_version": session_redact.RULESET_VERSION,
            "parser_version": sessions_parse.PARSER_VERSION,
-           "sources": ["claude", "codex"],
+           "sources": ["claude", "codex", "agy"],
+           "source_formats": {"agy": [sessions_parse.AGY_FORMAT]},
            "ready": _STATE["ready"], "docs": None, "sessions": None,
            "pending_embeddings": None, "last_retention_run": None,
            "caller_host": caller.get("host"),

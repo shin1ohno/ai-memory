@@ -1,24 +1,30 @@
-"""Claude Code transcript parser (design spec §6.1, C1). Pure, no I/O.
+"""Session text parsers (design spec §6.1, C1). Pure, no I/O.
 
 Turns raw (already masked) JSONL lines into message docs for
 `memory-session-message` (§7.1.2) and a per-segment session delta that
 `merge_session` folds into the `memory-session` doc (§7.1.1).
 
-Lenient by design: an unknown record type, an unknown content-block type, or a
+Claude/Codex parsing is lenient: an unknown record type, an unknown content-block type, or a
 line that is not a JSON object is counted and skipped, never raised (§8 row 4 —
 Claude Code changes its format without notice). The counters surface in
-`/status`.
+`/status`. Agy projections are schema-validated before parsing.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import re
+from datetime import datetime, timezone
 
 import session_codex
 
-PARSER_VERSION = "p2"
+PARSER_VERSION = "p3"
+AGY_FORMAT = "agy-text/1"
+AGY_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_AGY_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")
+_AGY_PATH_RE = re.compile(r"/[^\x00-\x1f\x7f\ud800-\udfff]{0,4095}")
 
 INDEXED_TYPES = frozenset({"user", "assistant"})
 # Record types that are known and deliberately not indexed as messages. Anything
@@ -46,6 +52,94 @@ INTERACTIVE_ENTRYPOINTS = frozenset({"cli", "claude-desktop"}) | session_codex.I
 
 # Title source priority, highest first (§6.1).
 TITLE_PRIORITY = {"custom-title": 4, "ai-title": 3, "summary": 2, "first-user": 1}
+
+
+def is_agy_session(src: dict) -> bool:
+    return any(isinstance(src.get(field), str) and src[field].startswith(prefix)
+               for field, prefix in (("project_dir", "agy-"), ("entrypoint", "agy-"),
+                                     ("jsonl_path", "agy:")))
+
+
+class AgyValidationError(ValueError):
+    def __init__(self, lines):
+        super().__init__("invalid agy projection")
+        self.lines = lines
+
+
+def _agy_path(value) -> bool:
+    return (isinstance(value, str) and _AGY_PATH_RE.fullmatch(value) is not None
+            and not value.startswith("//") and posixpath.normpath(value) == value)
+
+
+def _agy_timestamp(value) -> bool:
+    if not isinstance(value, str) or not _AGY_TIMESTAMP_RE.fullmatch(value):
+        return False
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def validate_source_records(lines: list, source: str) -> None:
+    if source == "agy":
+        return
+    bad = []
+    for i, line in enumerate(lines):
+        rec = json.loads(line)
+        if (rec.get("type") in ("agy-session", "agy-usage") or "agy_step_idx" in rec
+                or any(isinstance(rec.get(k), str) and rec[k].startswith(prefix)
+                       for k, prefix in (("format", "agy-"), ("uuid", "agy:"),
+                                         ("entrypoint", "agy-")))):
+            bad.append(i)
+    if bad:
+        raise AgyValidationError(bad)
+
+
+def validate_agy_segment(lines: list, session_id: str, offset: int, *,
+                         cwd_candidates=None, last_step_idx: int = -1) -> int:
+    """Validate the entire projection before either sink sees it."""
+    candidates = list(cwd_candidates or []) if offset else []
+    bad = []
+    for i, line in enumerate(lines):
+        rec = json.loads(line)
+        rtype = rec.get("type")
+        if rtype == "session-search-tombstone" and (offset > 0 or i > 0):
+            if (set(rec) != {"type", "reason", "kinds", "line_offset"}
+                    or rec.get("reason") not in ("unmasked_secret", "too_large")
+                    or not isinstance(rec.get("kinds"), list)
+                    or not all(isinstance(k, str) for k in rec["kinds"])
+                    or type(rec.get("line_offset")) is not int or rec["line_offset"] < 0):
+                bad.append(i)
+            continue
+        common = {"type", "format", "uuid", "timestamp", "cwd", "entrypoint"}
+        valid = (rec.get("format") == AGY_FORMAT and rec.get("entrypoint") == "agy-unknown"
+                 and _agy_timestamp(rec.get("timestamp")) and _agy_path(rec.get("cwd")))
+        if offset == 0 and i == 0:
+            candidates = rec.get("cwd_candidates")
+            valid = (valid and rtype == "agy-session" and set(rec) == common | {"cwd_candidates"}
+                     and rec.get("uuid") == session_id and isinstance(candidates, list)
+                     and bool(candidates) and all(_agy_path(c) for c in candidates)
+                     and len(set(candidates)) == len(candidates) and rec["cwd"] in candidates)
+            candidates = candidates if valid else []
+        else:
+            idx, message = rec.get("agy_step_idx"), rec.get("message")
+            valid = (valid and isinstance(rtype, str) and rtype in INDEXED_TYPES
+                     and set(rec) == common | {"agy_step_idx", "message"}
+                     and type(idx) is int and idx >= 0 and idx > last_step_idx
+                     and rec.get("uuid") == f"agy:{session_id}:step:{idx}"
+                     and rec["cwd"] in candidates and isinstance(message, dict)
+                     and set(message) == {"role", "content"} and message.get("role") == rtype
+                     and isinstance(message.get("content"), list) and bool(message["content"])
+                     and all(isinstance(b, dict) and set(b) == {"type", "text"}
+                             and b.get("type") == "text" and isinstance(b.get("text"), str)
+                             and bool(b["text"].strip()) for b in message["content"]))
+            if valid:
+                last_step_idx = idx
+        if not valid:
+            bad.append(i)
+    if bad:
+        raise AgyValidationError(bad)
+    return last_step_idx
 
 
 def encode_cwd(cwd: str) -> str:
@@ -151,6 +245,46 @@ def new_counters() -> dict:
             "invalid_lines": 0, "missing_uuid": 0, "tombstones": 0}
 
 
+def _new_delta() -> dict:
+    return {"first_cwd": None, "cwd_candidates": [], "git_branch": None, "entrypoint": None,
+            "cc_version": None, "started_at": None, "updated_at": None,
+            "titles": {}, "message_count": 0, "text_message_count": 0, "tombstones": 0}
+
+
+def _parse_agy_lines(session_key, lines, start_offset, *, host, session_id, redact_version):
+    counters, delta, docs = new_counters(), _new_delta(), []
+    delta["entrypoint"] = delta["entrypoint_effective"] = "agy-unknown"
+    for i, line in enumerate(lines):
+        rec = json.loads(line)
+        rtype = rec["type"]
+        if rtype == "session-search-tombstone":
+            counters["tombstones"] += 1
+            delta["tombstones"] += 1
+            continue
+        ts = datetime.fromisoformat(rec["timestamp"].replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+        ts = ts.replace("+00:00", "Z")
+        delta["started_at"] = min(delta["started_at"] or ts, ts)
+        delta["updated_at"] = max(delta["updated_at"] or ts, ts)
+        delta["first_cwd"] = delta["first_cwd"] or rec["cwd"]
+        if rtype == "agy-session":
+            delta["cwd_candidates"] = rec["cwd_candidates"]
+            continue
+        text = "\n".join(block["text"] for block in rec["message"]["content"])
+        if rtype == "user" and "first-user" not in delta["titles"]:
+            delta["titles"]["first-user"] = text
+        delta["message_count"] += 1
+        delta["text_message_count"] += 1
+        docs.append({
+            "_id": doc_id(session_key, rec["uuid"]), "session_key": session_key,
+            "session_id": session_id, "host": host, "cwd": rec["cwd"], "interactive": False,
+            "uuid": rec["uuid"], "parent_uuid": None, "message_id": None, "role": rtype,
+            "ts": ts, "is_sidechain": False, "agent_id": None, "text": text,
+            "tool_text": None, "tool_names": [], "embedding_status": "pending",
+            "line_offset": start_offset + i, "redact_version": redact_version,
+        })
+    return {"docs": docs, "delta": delta, "counters": counters, "codex_state": None}
+
+
 def parse_lines(session_key: str, kind: str, lines: list, start_offset: int, *,
                 host: str, session_id: str, agent_id: str | None = None,
                 known_entrypoint: str | None = None, redact_version: str = "",
@@ -167,13 +301,12 @@ def parse_lines(session_key: str, kind: str, lines: list, start_offset: int, *,
     ordering and generation purge need; it is not a byte position, because the
     masked line lengths differ from the raw ones the cursor counts.
     """
+    if source == "agy":
+        return _parse_agy_lines(session_key, lines, start_offset, host=host,
+                                session_id=session_id, redact_version=redact_version)
     counters = new_counters()
     docs: list[dict] = []
-    delta = {
-        "first_cwd": None, "cwd_candidates": [], "git_branch": None, "entrypoint": None,
-        "cc_version": None, "started_at": None, "updated_at": None,
-        "titles": {}, "message_count": 0, "text_message_count": 0, "tombstones": 0,
-    }
+    delta = _new_delta()
     entrypoint = known_entrypoint
     codex_cwd = known_cwd
     codex_stream = source == "codex" or session_codex.is_codex(entrypoint)
@@ -311,7 +444,7 @@ def merge_session(existing: dict | None, delta: dict, *, project_dir: str) -> di
     s["cwd_candidates"] = cands
     rc, ok = choose_resume_cwd(cands, project_dir)
     s["resume_cwd"] = rc
-    s["resume_cwd_verified"] = ok
+    s["resume_cwd_verified"] = ok and not project_dir.startswith("agy-")
     for f in ("git_branch", "cc_version"):
         if delta.get(f):
             s[f] = delta[f]
