@@ -320,12 +320,34 @@ def add_cors(headers: dict) -> dict:
 
 # ── Request handling ───────────────────────────────────────────────────
 
-# Resource identifier — distinct from the issuer root to avoid MCP client confusion
-RESOURCE_ID = f"{OIDC_ISSUER}{PATH_PREFIX}" if PATH_PREFIX else OIDC_ISSUER
 
-WWW_AUTH = (
-    f'Bearer resource_metadata="{RESOURCE_ID}/.well-known/oauth-protected-resource"'
+def resolve_resource_urls(
+    issuer: str,
+    path_prefix: str = "",
+    resource_id: str = "",
+    metadata_url: str = "",
+) -> tuple[str, str]:
+    """Return (resource_id, metadata_url), allowing endpoint-scoped resource IDs."""
+    metadata_base = f"{issuer}{path_prefix}" if path_prefix else issuer
+    resolved_resource = resource_id.strip() or metadata_base
+    resolved_metadata = (
+        metadata_url.strip()
+        or f"{metadata_base}/.well-known/oauth-protected-resource"
+    )
+    return resolved_resource, resolved_metadata
+
+
+# Resource identifier may include an endpoint suffix (e.g. /memory/mcp) while
+# metadata_url keeps the nginx prefix where .well-known/oauth-protected-resource
+# is mounted (/memory).
+RESOURCE_ID, RESOURCE_METADATA_URL = resolve_resource_urls(
+    OIDC_ISSUER,
+    PATH_PREFIX,
+    os.environ.get("RESOURCE_ID", ""),
+    os.environ.get("RESOURCE_METADATA_URL", ""),
 )
+
+WWW_AUTH = f'Bearer resource_metadata="{RESOURCE_METADATA_URL}"'
 
 HOP_BY_HOP = frozenset(
     ("host", "authorization", "transfer-encoding", "connection", "keep-alive")
@@ -406,7 +428,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
             JSONRPC_UNAUTHORIZED,
             "unauthorized",
             401,
-            add_cors({"WWW-Authenticate": WWW_AUTH}),
+            add_cors({"WWW-Authenticate": f'Bearer resource_metadata="{RESOURCE_METADATA_URL}"'}),
         )
 
     claims = await verifier.verify(auth[7:])
@@ -419,8 +441,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
             add_cors({
                 "WWW-Authenticate": (
                     f'Bearer error="invalid_token",'
-                    f' resource_metadata="{RESOURCE_ID}'
-                    f'/.well-known/oauth-protected-resource"'
+                    f' resource_metadata="{RESOURCE_METADATA_URL}"'
                 )
             }),
         )
