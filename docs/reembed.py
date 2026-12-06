@@ -7,6 +7,7 @@ voyage-4-large: the script sends that name itself and ignores EMBEDDING_MODEL, s
 environment still naming the old model cannot fill the -v4 indices with old vectors.
 """
 import argparse
+import base64
 import json
 import os
 import ssl
@@ -87,16 +88,18 @@ def main(argv):
         os.environ["EMBEDDING_MODEL"] = args.model
     es_url = os.environ["ES_URL"].rstrip("/")
     ctx = ssl.create_default_context()  # verification stays on; SSL_CERT_FILE for a private CA
-    pw = urllib.request.HTTPPasswordMgrWithDefaultRealm()
-    pw.add_password(None, es_url, os.environ["ES_USER"], os.environ["ES_PASSWORD"])
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPBasicAuthHandler(pw), urllib.request.HTTPSHandler(context=ctx)
-    )
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+    # Sent with the first request, not after a 401 challenge: Elasticsearch answers an
+    # unauthenticated request and closes the connection while a large _bulk body is
+    # still being sent, so the challenge never reaches urllib.
+    cred = f"{os.environ['ES_USER']}:{os.environ['ES_PASSWORD']}".encode()
+    auth = "Basic " + base64.b64encode(cred).decode()
 
     def es(method, path, body=None, ndjson=False):
         data = body if ndjson else (json.dumps(body).encode() if body is not None else None)
         ctype = "application/x-ndjson" if ndjson else "application/json"
-        req = urllib.request.Request(es_url + path, data=data, method=method, headers={"Content-Type": ctype})
+        req = urllib.request.Request(es_url + path, data=data, method=method,
+                                     headers={"Content-Type": ctype, "Authorization": auth})
         return json.load(opener.open(req))
 
     total = 0
