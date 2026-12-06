@@ -5,7 +5,7 @@ calls Voyage; --apply writes the re-embedded copy using the embedded field (`tex
 session messages); a bulk error aborts; null text is copied without Voyage; --apply refuses
 any model but voyage-4-large whatever EMBEDDING_MODEL says; requests stay under 120000
 estimated tokens and 128 inputs; HTTP 429 is retried with bounded backoff; memory-session
-is copied to its -v4 name without vectors.
+is copied to its -v4 name without vectors; Elasticsearch credentials go with the first request.
 """
 import json
 import os
@@ -18,10 +18,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "docs/reembed.py"
+ES_AUTH = "Basic dTpw"  # u:p, the credentials run_script passes
 
 
 class Fake(BaseHTTPRequestHandler):
     log = []
+    unauthenticated = []  # Elasticsearch paths requested without the credentials
     bulk_errors = False
     docs = None  # index -> list of _source; None = one default doc per index
     voyage_status = None  # answer every embedding request with this HTTP status
@@ -48,6 +50,15 @@ class Fake(BaseHTTPRequestHandler):
             Fake.log.append(("model", req["model"]))
             out = {"data": [{"index": i, "embedding": [9.0]} for i in range(len(req["input"]))]}
             Fake.log.append(("voyage", req["input"]))
+        elif self.headers.get("Authorization") != ES_AUTH:
+            # A challenge, as Elasticsearch sends: a client that waits for it would pass
+            # on a small body, so the request itself is recorded and asserted on.
+            Fake.unauthenticated.append(path)
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="security"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         elif path == "/_bulk":
             Fake.log.append(("bulk", body))
             out = {"errors": Fake.bulk_errors, "items": [{"index": {"error": "boom"}}]}
@@ -84,6 +95,7 @@ class Reembed(unittest.TestCase):
 
     def run_script(self, *args, bulk_errors=False, docs=None, voyage_429=0, voyage_status=None, env_extra=None):
         Fake.log.clear()
+        Fake.unauthenticated.clear()
         Fake.bulk_errors = bulk_errors
         Fake.docs = docs
         Fake.voyage_429 = voyage_429
@@ -100,6 +112,12 @@ class Reembed(unittest.TestCase):
         self.assertEqual(Fake.log, [])
         self.assertIn("memory-fact: 1 docs", r.stdout)
         self.assertIn("written=0", r.stdout)
+
+    def test_es_credentials_go_with_the_first_request(self):
+        r = self.run_script("--apply", "--model", "voyage-4-large")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue([x for kind, x in Fake.log if kind == "bulk"])
+        self.assertEqual(Fake.unauthenticated, [])
 
     def test_apply_writes_reembedded_copy_with_the_embedded_field(self):
         r = self.run_script("--apply", "--model", "voyage-4-large")
