@@ -1,6 +1,6 @@
 """Stdlib-only Voyage AI embedding client for the memory-keeper worker.
 
-POST {VOYAGE_ENDPOINT}/embeddings with model=voyage-3-large, output_dimension=1024,
+POST {VOYAGE_ENDPOINT}/embeddings with model=voyage-4-large, output_dimension=1024,
 Bearer auth. 1 retry on 5xx/timeout, then raise VoyageUnavailable. Matches the
 server-side voyage.py contract (§4) so keeper-generated vectors are compatible
 with server-generated vectors (same model + dims + input_type semantics).
@@ -47,7 +47,7 @@ def _post_embeddings(payload, timeout=30):
 
 
 def _embed(texts, input_type):
-    model = os.environ.get("EMBEDDING_MODEL", "voyage-3-large")
+    model = os.environ.get("EMBEDDING_MODEL", "voyage-4-large")
     payload = {
         "model": model,
         "input": list(texts),

@@ -26,7 +26,7 @@ import httpx
 
 VOYAGE_API_KEY = os.environ["VOYAGE_API_KEY"]
 VOYAGE_ENDPOINT = os.environ.get("VOYAGE_ENDPOINT", "https://api.voyageai.com/v1").rstrip("/")
-EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "voyage-3-large")
+EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "voyage-4-large")
 # "voyage" (native input_type/output_dimension) or "openai" (OpenAI-compatible
 # {model, input, dimensions}). Default keeps hosted es-memory on Voyage.
 EMBEDDING_PROVIDER = os.environ.get("EMBEDDING_PROVIDER", "voyage").lower()
