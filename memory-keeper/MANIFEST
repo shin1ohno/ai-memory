@@ -5,6 +5,7 @@
 reconcile.py
 consolidate.py
 claude_judge.py
+claude_api.py
 merge_rules.py
 es_client.py
 voyage_client.py

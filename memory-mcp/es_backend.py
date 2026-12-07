@@ -2,8 +2,10 @@
 
 3 content indices (memory-fact / memory-knowledge / memory-episode) + a
 memory-all alias + memory-stats. strict ES basic tier: dense_vector + kNN + BM25,
-client-side RRF, multiplicative composite score. No LLM (write intelligence lives
-in the mini memory-keeper). Embeddings via Voyage AI (voyage.py).
+client-side RRF, multiplicative composite score. No LLM by default (write
+intelligence lives in the mini memory-keeper); CLAUDE_RERANK and CLAUDE_ENRICH add
+one Claude call to a recall or a write (docs/claude-api-features.md). Embeddings via
+Voyage AI (voyage.py).
 
 `chunk_text` + `content_hash` are ported VERBATIM from the legacy es-memory-mcp
 backend (pure, no I/O). Everything else is reimplemented async on
@@ -544,6 +546,33 @@ async def _ensure_alias(client: httpx.AsyncClient) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Optional Claude features, off by default (docs/claude-api-features.md)
+# --------------------------------------------------------------------------- #
+def _switch_on(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true")
+
+
+# rerank / enrich are imported where they are used: a deployment whose file list
+# predates them (the work overlay) keeps running as long as the switches are off.
+async def _enrichment(chunks: list[str], tags: list | None, dataset: str | None = None,
+                      doc_key: str | None = None) -> dict:
+    """Fields to merge into every chunk being written; {} when the switch is off."""
+    if not _switch_on("CLAUDE_ENRICH"):
+        return {}
+    import enrich
+    return await mcp_metrics.measure("enrich", enrich.enrich(
+        join_chunks(chunks), {"tags": tags, "dataset": dataset, "doc_key": doc_key}))
+
+
+def _embed_inputs(texts: list[str], extra: dict) -> list[str]:
+    """What gets embedded for `texts`: the texts themselves, with the context header in
+    front only when CLAUDE_ENRICH_EMBED is on as well. Stored `content` never has it."""
+    if extra and _switch_on("CLAUDE_ENRICH_EMBED"):
+        return [f"{extra['enrichment']['context_header']}\n\n{t}" for t in texts]
+    return texts
+
+
+# --------------------------------------------------------------------------- #
 # recall (contract §4)
 # --------------------------------------------------------------------------- #
 def _doc_id(_id: str, src: dict) -> str:
@@ -642,6 +671,9 @@ async def recall(query: str, memory_type: str | None = None, top_k: int = 10,
         if key not in best or comp > best[key][1]:
             best[key] = (_id, comp, src)
     scored = sorted(best.values(), key=lambda t: t[1], reverse=True)
+    if _switch_on("CLAUDE_RERANK"):
+        import rerank
+        scored = await mcp_metrics.measure("rerank", rerank.rerank(query, scored))
     top = scored[:top_k]
 
     if top and bump_use:
@@ -720,7 +752,9 @@ async def remember_fact(content: str, tags: list | None, provenance: dict) -> di
             out["tags_added"] = missing
         return out
 
-    vec = (await mcp_metrics.measure("embed", voyage.embed_documents([content])))[0]
+    extra = await _enrichment([content], tags)
+    vec = (await mcp_metrics.measure(
+        "embed", voyage.embed_documents(_embed_inputs([content], extra))))[0]
     prov = dict(provenance or {})
     prov.setdefault("written_at", _now_iso())
     doc = {
@@ -733,6 +767,7 @@ async def remember_fact(content: str, tags: list | None, provenance: dict) -> di
         "use_count": 0,
         "content_hash": h,
         "reconcile_status": "raw",
+        **extra,
     }
     # ?refresh=wait_for is mandatory (design v3 §6 Phase A): a burst of writes
     # racing the refresh interval would otherwise dedup-miss and duplicate facts.
@@ -818,7 +853,9 @@ async def _ingest_chunks(chunks: list[str], dataset: str, doc_key: str,
     # re-ingest path agree with it.
     if tags is None:
         tags = await _prior_doc_tags(dataset, doc_key)
-    vecs = await mcp_metrics.measure("embed", voyage.embed_documents(chunks))
+    extra = await _enrichment(chunks, tags, dataset, doc_key)
+    vecs = await mcp_metrics.measure(
+        "embed", voyage.embed_documents(_embed_inputs(chunks, extra)))
     prov = dict(provenance or {})
     prov.setdefault("written_at", _now_iso())
     docs = []
@@ -836,6 +873,7 @@ async def _ingest_chunks(chunks: list[str], dataset: str, doc_key: str,
             "doc_key": doc_key,
             "parent_id": new_doc_id,
             "chunk_index": i,
+            **extra,
         }
         if derived_from:
             doc["derived_from"] = derived_from
@@ -881,7 +919,9 @@ async def _ingest_job(job_id: str, chunks, dataset, doc_key, new_doc_id, provena
 # append_episode (contract §4)
 # --------------------------------------------------------------------------- #
 async def append_episode(content: str, tags: list | None, provenance: dict) -> dict:
-    vec = (await mcp_metrics.measure("embed", voyage.embed_documents([content])))[0]
+    extra = await _enrichment([content], tags)
+    vec = (await mcp_metrics.measure(
+        "embed", voyage.embed_documents(_embed_inputs([content], extra))))[0]
     now = datetime.now(timezone.utc)
     prov = dict(provenance or {})
     prov.setdefault("written_at", _iso(now))
@@ -895,6 +935,7 @@ async def append_episode(content: str, tags: list | None, provenance: dict) -> d
         "use_count": 0,
         "content_hash": content_hash(content),
         "expires_at": _iso(now + timedelta(days=EPISODE_TTL_DAYS)),
+        **extra,
     }
     resp = await _es.request("POST", f"/{EPISODE_INDEX}/_doc?refresh=wait_for", json=doc)
     _raise_for_status(resp, "POST", f"/{EPISODE_INDEX}/_doc")
@@ -1077,7 +1118,9 @@ async def revise(id: str, content: str, provenance: dict, grant: str, agent: str
         return {"new_id": new_doc_id}
 
     # fact / episode: supersede single + write new
-    vec = (await mcp_metrics.measure("embed", voyage.embed_documents([content])))[0]
+    extra = await _enrichment([content], src.get("tags"))
+    vec = (await mcp_metrics.measure(
+        "embed", voyage.embed_documents(_embed_inputs([content], extra))))[0]
     memory_type = src.get("memory_type", "fact")
     new_doc = {
         "content": content,
@@ -1089,6 +1132,7 @@ async def revise(id: str, content: str, provenance: dict, grant: str, agent: str
         "use_count": 0,
         "content_hash": content_hash(content),
         "derived_from": [id],
+        **extra,
     }
     if memory_type == "fact":
         new_doc["reconcile_status"] = "raw"
