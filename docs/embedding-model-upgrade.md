@@ -13,7 +13,12 @@ every vector has been rewritten. Nothing in this repository runs the procedure; 
 
 Every index with a `dense_vector` field: `memory-fact`, `memory-knowledge`, `memory-episode`
 and `memory-session-message` (written by `sessions_app.py`). `memory-session` and
-`memory-stats` carry no vectors.
+`memory-stats` carry no vectors. `docs/reembed.py` also copies `memory-session` to
+`memory-session-v4` unchanged (no Voyage call), because step 5 points `SESSION_INDEX` at
+the `-v4` name and an empty index there would hide every session; `memory-stats` is not
+copied (statistics keep going to `memory-stats`). A document whose `text` is null or
+missing (most session messages not yet embedded) is counted as empty and copied without an
+embedding and without a Voyage call.
 
 ## Expected size and cost
 
@@ -51,11 +56,13 @@ Run on a host with ES and `VOYAGE_API_KEY` access (if the cluster certificate is
    STATS_INDEX=memory-stats-v4 SESSION_INDEX=memory-session-v4 SESSION_MESSAGE_INDEX=memory-session-message-v4 \
    ALL_ALIAS=memory-all-v4 bash es-indices-v2/setup_indices_v2.sh
    ```
-4. Copy with re-embedding (a real run, `--apply`); check the printed per-index counts match the dry run:
+4. Copy with re-embedding (a real run, `--apply`); check the printed per-index counts, including `memory-session`, match the dry run. `--apply` refuses to run unless `--model voyage-4-large` is given, and it sends that name whatever `EMBEDDING_MODEL` says in the environment, so the old model in `memory-v2.env` cannot write old vectors into the `-v4` indices. Each Voyage request holds at most 128 inputs and 120000 estimated tokens, and HTTP 429 is retried 5 times with doubling waits (2, 4, 8, 16, 32 s) before the run stops:
 
    ```bash
-   python3 docs/reembed.py --apply
+   python3 docs/reembed.py --apply --model voyage-4-large
    ```
+
+   A failed run can be repeated: documents are written under the same `_id`.
 5. Deploy this change so the env carries `EMBEDDING_MODEL=voyage-4-large`, set the unit's `FACT_INDEX`, `KNOWLEDGE_INDEX`, `EPISODE_INDEX`, `SESSION_INDEX`, `SESSION_MESSAGE_INDEX` (and `ALL_ALIAS=memory-all-v4`) to the `-v4` names, start the server and keepers, then verify with a recall whose expected hit you know.
 6. Keep the old indices at least a week before deleting them.
 
@@ -72,6 +79,7 @@ The model name is read from `EMBEDDING_MODEL` by both clients, so rollback needs
 
 ## docs/reembed.py
 
-The copy script used by steps 1 and 4. It has not been run: this change had no permission to
-reach Elasticsearch or the Voyage API, so it is only syntax-checked. Run step 1 and read its
-output before relying on step 4.
+The copy script used by steps 1 and 4. `tests/test_reembed_script.py` runs it against a fake
+Elasticsearch and a fake Voyage; it has not been run against a real cluster or the real API.
+Run step 1 and read its output before relying on step 4. Not covered here: adding the `-v4`
+indices to the daily snapshot policy (a separate step in the setup repository).
