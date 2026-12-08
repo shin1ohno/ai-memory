@@ -1,6 +1,6 @@
 # C-SES-9: Purge ordering
 
-Plan section 2.2. Python reference: `612b1cb` (unchanged at `17debf2`). Round-trip coverage: **covered**.
+Plan section 2.2. Python reference: `0d44015` (round-trip goldens captured at `612b1cb`/`17debf2`). Round-trip coverage: **covered**.
 
 ## Contract
 
@@ -9,12 +9,20 @@ messages; a competing writer loses the conditional write and removes what it wro
 ingest/blob/state with 409 `purged` (also after restart, from the marker); `DELETE /purged` clears the
 marker; the tombstone keeps no title, cwd or chunk list.
 
+`POST /blob` checks the content before the purge marker: its surrogate, file-count and secret checks (422 /
+413) and its sha256 check (400) come first, and with no archive backend configured it answers 200
+`{"stored": false, "reason": "archive_disabled"}` without looking at the marker. Only with a backend does
+a blob on a purged session answer 409 `purged`. A purged agy session is refused as purged, not as
+`unsupported_source`: the tombstone carries none of the fields that mark a session as agy.
+
 In detail, as the round trip checks it (two server processes on one ES and one archive):
 
 - `DELETE /session` answers `{"deleted_docs", "deleted_objects"}`. Its writes happen in this order: the
   session doc's conditional write (`if_seq_no`) to the purged form, the object list (paged), one delete
-  per object, then `_delete_by_query` on the messages.
-- The tombstone has exactly `session_key`, `host`, `purged_at`, `purged_by`.
+  per object, then `_delete_by_query` on the messages. With no archive backend configured there is no
+  list and no delete.
+- The tombstone has exactly `session_key`, `host`, `purged_at`, `purged_by` (the caller's agent,
+  sanitised to one token as in the audit lines).
 - After a purge, ingest, blob and state answer 409 `purged` from the purging process, from another
   process that only sees the marker, and after a restart. `GET /archive` answers 404 `not_found`.
 - `DELETE /purged` answers `{"cleared": true}` and removes the marker; the key can be ingested again;
@@ -28,7 +36,8 @@ In detail, as the round trip checks it (two server processes on one ES and one a
 ## Python reference
 
 - `memory-mcp/sessions_app.py:423-545` (write-then-verify, guarded write, tombstone, flip)
-- `memory-mcp/sessions_app.py:1414-1461` (`DELETE /session`, `DELETE /purged`)
+- `memory-mcp/sessions_app.py:1239-1290` (`POST /blob` check order)
+- `memory-mcp/sessions_app.py:1450-1498` (`DELETE /session`, `DELETE /purged`)
 
 ## Test
 

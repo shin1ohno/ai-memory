@@ -1,16 +1,16 @@
 # C-HTTP-8: SSE streaming
 
-Plan section 2.2. Python reference: `612b1cb`. Round-trip coverage: **covered**.
+Plan section 2.2. Python reference: `0d44015` (round-trip goldens captured at `612b1cb`/`17debf2`). Round-trip coverage: **covered**.
 
 ## Contract
 
-An upstream `text/event-stream` response is streamed chunk by chunk, not buffered; when the client goes
-away the upstream response is closed.
+An upstream response whose `Content-Type` contains `text/event-stream` is streamed chunk by chunk, not
+buffered; when the client goes away the upstream response is closed.
 
 ## Python reference
 
-- `auth-proxy/proxy.py:556-573`
-- `home-monitor:scripts/mcp-proxy.conf.tftpl:210-211 (nginx side)`
+- `auth-proxy/proxy.py:577-594`
+- `home-monitor:scripts/mcp-proxy.conf.tftpl:221-235@c1163ab (nginx side: location /memory/, proxy_buffering off at 229)`
 
 ## Test
 
