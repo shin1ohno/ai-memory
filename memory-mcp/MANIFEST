@@ -6,6 +6,8 @@ server.py
 es_backend.py
 voyage.py
 scoring.py
+rerank.py
+enrich.py
 identity.py
 policy_mcp.py
 session_redact.py

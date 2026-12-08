@@ -1695,7 +1695,7 @@ class ServerWiring(unittest.TestCase):
         self.assertIn("sessions_app.start_background()", src)
 
     def test_parse_and_redact_versions_exposed(self):
-        self.assertEqual(sessions_parse.PARSER_VERSION, "p2")
+        self.assertEqual(sessions_parse.PARSER_VERSION, "p3")
         self.assertEqual(session_redact.RULESET_VERSION, "r1")
 
 
