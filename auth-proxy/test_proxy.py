@@ -392,6 +392,74 @@ class UpstreamBoundaryTest(unittest.TestCase):
         self.assertEqual(cors, "*")
         self.assertEqual(self.upstream_hits, [])
 
+    def test_resolve_resource_urls_defaults_and_overrides(self):
+        self.assertEqual(
+            proxy.resolve_resource_urls("https://mcp.ohno.be", "/memory"),
+            (
+                "https://mcp.ohno.be/memory",
+                "https://mcp.ohno.be/memory/.well-known/oauth-protected-resource",
+            ),
+        )
+        self.assertEqual(
+            proxy.resolve_resource_urls(
+                "https://mcp.ohno.be",
+                "/memory",
+                " https://mcp.ohno.be/memory/mcp ",
+            ),
+            (
+                "https://mcp.ohno.be/memory/mcp",
+                "https://mcp.ohno.be/memory/.well-known/oauth-protected-resource",
+            ),
+        )
+        self.assertEqual(
+            proxy.resolve_resource_urls(
+                "https://mcp.ohno.be",
+                "/memory",
+                "https://mcp.ohno.be/memory/mcp",
+                " https://mcp.ohno.be/.well-known/oauth-protected-resource/memory/mcp ",
+            ),
+            (
+                "https://mcp.ohno.be/memory/mcp",
+                "https://mcp.ohno.be/.well-known/oauth-protected-resource/memory/mcp",
+            ),
+        )
+
+    def test_decoupled_resource_id_keeps_prefix_metadata_url(self):
+        async def scenario(client, *_):
+            meta = await client.get("/.well-known/oauth-protected-resource")
+            meta_json = await meta.json()
+            missing = await client.post("/mcp", data=b"{}")
+            await missing.read()
+            invalid = await client.post(
+                "/mcp",
+                data=b"{}",
+                headers={"Authorization": "Bearer wrong"},
+            )
+            await invalid.read()
+            return (
+                (meta.status, meta_json),
+                (missing.status, missing.headers.get("WWW-Authenticate")),
+                (invalid.status, invalid.headers.get("WWW-Authenticate")),
+            )
+
+        res_id = "https://mcp.ohno.be/memory/mcp"
+        meta_url = "https://mcp.ohno.be/memory/.well-known/oauth-protected-resource"
+        with patch.object(proxy, "RESOURCE_ID", res_id), patch.object(
+            proxy, "RESOURCE_METADATA_URL", meta_url
+        ):
+            (meta_st, meta_json), (miss_st, miss_auth), (inv_st, inv_auth) = (
+                self.run_against(scenario)
+            )
+        self.assertEqual(meta_st, 200)
+        self.assertEqual(meta_json["resource"], res_id)
+        self.assertEqual(miss_st, 401)
+        self.assertEqual(miss_auth, f'Bearer resource_metadata="{meta_url}"')
+        self.assertEqual(inv_st, 401)
+        self.assertEqual(
+            inv_auth,
+            f'Bearer error="invalid_token", resource_metadata="{meta_url}"',
+        )
+
     # ── F5: forwarding headers are the proxy's own ──
 
     def forwarded_headers(self, inbound: dict) -> dict:
