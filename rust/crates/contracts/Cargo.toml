@@ -1,0 +1,15 @@
+[package]
+name = "ai-memory-contracts"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "ai-memory's external contracts (contracts/specs) as Rust values and pure rules"
+
+[lib]
+name = "contracts"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
