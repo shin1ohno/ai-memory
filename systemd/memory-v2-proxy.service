@@ -15,16 +15,16 @@ Environment=OIDC_JWKS_URL=https://mcp.ohno.be/.well-known/jwks.json
 # UPSTREAM_URL + path_qs, re-mapping to the v2 server's /memory/mcp mount on :8010.
 Environment=UPSTREAM_URL=http://127.0.0.1:8010/memory
 Environment=PORT=8767
-# PATH_PREFIX only sets the advertised RESOURCE_ID (OIDC_ISSUER + PATH_PREFIX) at
-# .well-known/oauth-protected-resource — NOT routing. At cutover this proxy serves
-# the production /memory/ route (nginx memory_upstream_servers -> :8767), so it must
-# advertise https://mcp.ohno.be/memory (already in MEMORY_AUDIENCES), not /memory-v2.
+# PATH_PREFIX keeps the nginx mount prefix for .well-known/oauth-protected-resource,
+# while RESOURCE_ID names the canonical MCP endpoint URI per RFC 9728 so strict
+# OAuth clients (e.g. agy) accept the Protected Resource Metadata document.
 Environment=PATH_PREFIX=/memory
+Environment=RESOURCE_ID=https://mcp.ohno.be/memory/mcp
 # v2 identity enforcement (contract §2b/§3). When MEMORY_AUDIENCES is set the
 # proxy enforces the grant matrix (client_credentials vs authorization_code) and
 # injects X-Verified-{Sub,Client-Id,Grant}. Empty would leave the block inert
 # (the shared proxy.py serves the v1 memory namespace unaffected).
-Environment=MEMORY_AUDIENCES=https://mcp.ohno.be/memory,memory
+Environment=MEMORY_AUDIENCES=https://mcp.ohno.be/memory/mcp,https://mcp.ohno.be/memory,memory
 # authorization_code sub = the Google login email the consent app writes as the
 # Hydra subject (userinfo.email), gated by SSM /hydra/allowed-emails — NOT the
 # Anthropic-account (Apple relay) address. A mismatch here 403s every claude.ai

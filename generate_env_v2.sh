@@ -4,7 +4,7 @@
 #
 # v2 (Voyage embeddings) — contract §2a keys ONLY. Index names come from the
 # systemd unit's Environment= lines, NOT this .env. Deliberately drops the v1
-# OPENAI_* keys and MEM0_USER: v2 embeds via Voyage (voyage-3-large, 1024-dim)
+# OPENAI_* keys and MEM0_USER: v2 embeds via Voyage (voyage-4-large, 1024-dim)
 # and derives identity from provenance, not a static user id.
 #
 # ES_URL targets es-0 (192.168.1.77); the httpx client follows the node it is
@@ -88,7 +88,7 @@ ES_PASSWORD=${ELASTIC_PASSWORD}
 ES_VERIFY_CERTS=false
 VOYAGE_API_KEY=${VOYAGE_API_KEY}
 VOYAGE_ENDPOINT=https://api.voyageai.com/v1
-EMBEDDING_MODEL=voyage-3-large
+EMBEDDING_MODEL=voyage-4-large
 EMBEDDING_DIMENSIONS=1024
 SESSION_SCOPE_POLICY='${SESSION_SCOPE_POLICY}'
 EOF

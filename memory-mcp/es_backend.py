@@ -2,8 +2,10 @@
 
 3 content indices (memory-fact / memory-knowledge / memory-episode) + a
 memory-all alias + memory-stats. strict ES basic tier: dense_vector + kNN + BM25,
-client-side RRF, multiplicative composite score. No LLM (write intelligence lives
-in the mini memory-keeper). Embeddings via Voyage AI (voyage.py).
+client-side RRF, multiplicative composite score. No LLM by default (write
+intelligence lives in the mini memory-keeper); CLAUDE_RERANK and CLAUDE_ENRICH add
+one Claude call to a recall or a write (docs/claude-api-features.md). Embeddings via
+Voyage AI (voyage.py).
 
 `chunk_text` + `content_hash` are ported VERBATIM from the legacy es-memory-mcp
 backend (pure, no I/O). Everything else is reimplemented async on
@@ -16,6 +18,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -229,32 +232,82 @@ def _index_for(memory_type: str | None) -> str:
     }.get(memory_type, ALL_ALIAS)
 
 
+# ES exception type names are its exception class names in snake_case
+# (`security_exception`, `version_conflict_engine_exception`).
+_ES_TYPE_RE = re.compile(r"[a-z][a-z0-9_]{0,70}_exception")
+
+
+def _es_type_token(value: Any) -> str:
+    """An ES exception type name, or `?` when the value does not look like one.
+
+    The body is untrusted text: a proxy's page or a malformed reply must not
+    smuggle content into the log through the one field that is logged verbatim,
+    so only the shape ES itself produces passes.
+    """
+    if isinstance(value, str) and _ES_TYPE_RE.fullmatch(value):
+        return value
+    return "?"
+
+
+def _es_error_summary(resp: httpx.Response) -> str:
+    """`error_type=... root_cause=... reason_len=...` for an ES error reply.
+
+    Never the body and never `reason` itself: ES quotes the failing input there
+    (a mapping error previews the field value, a query-parse error echoes the
+    query), so either could carry a document or a search term into the log.
+    """
+    try:
+        err = resp.json().get("error")
+    except Exception:  # noqa: BLE001 — not JSON (proxy page, truncated reply)
+        return f"error_type=? root_cause=? reason_len=? body_len={len(resp.content)}"
+    if isinstance(err, str):  # `{"error": "..."}` form, no structure to read
+        return f"error_type=? root_cause=? reason_len={len(err)}"
+    if not isinstance(err, dict):
+        return "error_type=? root_cause=? reason_len=?"
+    reason = err.get("reason")
+    roots = err.get("root_cause")
+    root_types: list[str] = []
+    if isinstance(roots, list):
+        for r in roots:
+            t = _es_type_token(r.get("type") if isinstance(r, dict) else None)
+            if t not in root_types:
+                root_types.append(t)
+    return (f"error_type={_es_type_token(err.get('type'))} "
+            f"root_cause={','.join(root_types[:3]) or '-'} "
+            f"reason_len={len(reason) if isinstance(reason, str) else '?'}")
+
+
 def _raise_for_status(resp: httpx.Response, method: str, path: str) -> None:
-    """`raise_for_status()`, but log ES's own reason first.
+    """`raise_for_status()`, but log what kind of error ES returned first.
 
     httpx's error message carries only the status and the URL, so an
     authorization failure reaches the MCP caller as a bare
     `403 Forbidden for url .../_update_by_query` with no way to tell WHICH
-    principal ES rejected or WHICH action it wanted. ES puts both in the
-    response body (`action [indices:data/write/update/byquery] is unauthorized
-    for user [...]`) and that body was being discarded.
+    principal ES rejected or WHICH kind of failure it was.
 
     This is the auth-boundary rule applied server-side: a reject at an
     authn/authz boundary logs its variant unconditionally, never behind a
-    debug flag. The body is truncated and carries no credential — ES echoes the
-    denied action, the principal and the index, not the password.
+    debug flag. The variant is `error.type` and the root-cause types; with
+    the method, the ES path and the configured principal (`es_user`, the name,
+    never the password) that is enough to tell an authorization reject from a
+    mapping or parse error and to reproduce it with `_has_privileges`.
+
+    The body itself is NOT logged (it was, as `body=` up to 800 chars, from
+    2026-08-17 to 2026-11-28): ES error bodies quote the failing input, and
+    these lines go to a persistent log file on the host. The query string is
+    dropped from the path for the same reason; callers build it from ES
+    parameters, but a log line should not depend on that staying true.
 
     Observed 2026-08-17: `revise`/`forget` on memory-knowledge returned 403
     through the server while the SAME endpoint, as the SAME configured
     ES_USER, returned 200 from curl (privileges verified with
     `_has_privileges`, live role checked, no index write-block, credential not
-    stale). With the body dropped there was nothing left to diagnose from.
+    stale). With nothing logged there was nothing left to diagnose from.
     """
     if resp.is_error:
-        detail = resp.text[:800].replace("\n", " ")
         print(
-            f"ES-ERROR status={resp.status_code} {method} {path} "
-            f"es_user={ES_USER} body={detail}",
+            f"ES-ERROR status={resp.status_code} {method} {path.split('?', 1)[0]} "
+            f"es_user={ES_USER} {_es_error_summary(resp)}",
             file=sys.stderr,
             flush=True,
         )
@@ -493,6 +546,33 @@ async def _ensure_alias(client: httpx.AsyncClient) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Optional Claude features, off by default (docs/claude-api-features.md)
+# --------------------------------------------------------------------------- #
+def _switch_on(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true")
+
+
+# rerank / enrich are imported where they are used: a deployment whose file list
+# predates them (the work overlay) keeps running as long as the switches are off.
+async def _enrichment(chunks: list[str], tags: list | None, dataset: str | None = None,
+                      doc_key: str | None = None) -> dict:
+    """Fields to merge into every chunk being written; {} when the switch is off."""
+    if not _switch_on("CLAUDE_ENRICH"):
+        return {}
+    import enrich
+    return await mcp_metrics.measure("enrich", enrich.enrich(
+        join_chunks(chunks), {"tags": tags, "dataset": dataset, "doc_key": doc_key}))
+
+
+def _embed_inputs(texts: list[str], extra: dict) -> list[str]:
+    """What gets embedded for `texts`: the texts themselves, with the context header in
+    front only when CLAUDE_ENRICH_EMBED is on as well. Stored `content` never has it."""
+    if extra and _switch_on("CLAUDE_ENRICH_EMBED"):
+        return [f"{extra['enrichment']['context_header']}\n\n{t}" for t in texts]
+    return texts
+
+
+# --------------------------------------------------------------------------- #
 # recall (contract §4)
 # --------------------------------------------------------------------------- #
 def _doc_id(_id: str, src: dict) -> str:
@@ -591,6 +671,9 @@ async def recall(query: str, memory_type: str | None = None, top_k: int = 10,
         if key not in best or comp > best[key][1]:
             best[key] = (_id, comp, src)
     scored = sorted(best.values(), key=lambda t: t[1], reverse=True)
+    if _switch_on("CLAUDE_RERANK"):
+        import rerank
+        scored = await mcp_metrics.measure("rerank", rerank.rerank(query, scored))
     top = scored[:top_k]
 
     if top and bump_use:
@@ -669,7 +752,9 @@ async def remember_fact(content: str, tags: list | None, provenance: dict) -> di
             out["tags_added"] = missing
         return out
 
-    vec = (await mcp_metrics.measure("embed", voyage.embed_documents([content])))[0]
+    extra = await _enrichment([content], tags)
+    vec = (await mcp_metrics.measure(
+        "embed", voyage.embed_documents(_embed_inputs([content], extra))))[0]
     prov = dict(provenance or {})
     prov.setdefault("written_at", _now_iso())
     doc = {
@@ -682,6 +767,7 @@ async def remember_fact(content: str, tags: list | None, provenance: dict) -> di
         "use_count": 0,
         "content_hash": h,
         "reconcile_status": "raw",
+        **extra,
     }
     # ?refresh=wait_for is mandatory (design v3 §6 Phase A): a burst of writes
     # racing the refresh interval would otherwise dedup-miss and duplicate facts.
@@ -767,7 +853,9 @@ async def _ingest_chunks(chunks: list[str], dataset: str, doc_key: str,
     # re-ingest path agree with it.
     if tags is None:
         tags = await _prior_doc_tags(dataset, doc_key)
-    vecs = await mcp_metrics.measure("embed", voyage.embed_documents(chunks))
+    extra = await _enrichment(chunks, tags, dataset, doc_key)
+    vecs = await mcp_metrics.measure(
+        "embed", voyage.embed_documents(_embed_inputs(chunks, extra)))
     prov = dict(provenance or {})
     prov.setdefault("written_at", _now_iso())
     docs = []
@@ -785,6 +873,7 @@ async def _ingest_chunks(chunks: list[str], dataset: str, doc_key: str,
             "doc_key": doc_key,
             "parent_id": new_doc_id,
             "chunk_index": i,
+            **extra,
         }
         if derived_from:
             doc["derived_from"] = derived_from
@@ -830,7 +919,9 @@ async def _ingest_job(job_id: str, chunks, dataset, doc_key, new_doc_id, provena
 # append_episode (contract §4)
 # --------------------------------------------------------------------------- #
 async def append_episode(content: str, tags: list | None, provenance: dict) -> dict:
-    vec = (await mcp_metrics.measure("embed", voyage.embed_documents([content])))[0]
+    extra = await _enrichment([content], tags)
+    vec = (await mcp_metrics.measure(
+        "embed", voyage.embed_documents(_embed_inputs([content], extra))))[0]
     now = datetime.now(timezone.utc)
     prov = dict(provenance or {})
     prov.setdefault("written_at", _iso(now))
@@ -844,6 +935,7 @@ async def append_episode(content: str, tags: list | None, provenance: dict) -> d
         "use_count": 0,
         "content_hash": content_hash(content),
         "expires_at": _iso(now + timedelta(days=EPISODE_TTL_DAYS)),
+        **extra,
     }
     resp = await _es.request("POST", f"/{EPISODE_INDEX}/_doc?refresh=wait_for", json=doc)
     _raise_for_status(resp, "POST", f"/{EPISODE_INDEX}/_doc")
@@ -1026,7 +1118,9 @@ async def revise(id: str, content: str, provenance: dict, grant: str, agent: str
         return {"new_id": new_doc_id}
 
     # fact / episode: supersede single + write new
-    vec = (await mcp_metrics.measure("embed", voyage.embed_documents([content])))[0]
+    extra = await _enrichment([content], src.get("tags"))
+    vec = (await mcp_metrics.measure(
+        "embed", voyage.embed_documents(_embed_inputs([content], extra))))[0]
     memory_type = src.get("memory_type", "fact")
     new_doc = {
         "content": content,
@@ -1038,6 +1132,7 @@ async def revise(id: str, content: str, provenance: dict, grant: str, agent: str
         "use_count": 0,
         "content_hash": content_hash(content),
         "derived_from": [id],
+        **extra,
     }
     if memory_type == "fact":
         new_doc["reconcile_status"] = "raw"

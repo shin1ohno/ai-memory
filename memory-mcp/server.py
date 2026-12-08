@@ -1,10 +1,11 @@
 """memory-mcp v2 — single `memory` MCP server (contract §5).
 
 8 async tools (recall / remember / ingest / revise / forget / get / browse /
-memory_stats) over 3 ES indices. No LLM: write intelligence lives in the mini
-memory-keeper. Provenance is stamped SERVER-SIDE from the auth-proxy's verified
-X-Verified-* headers (identity.py), never from tool args. Every tools/call
-first passes the per-client CLIENT_POLICY gate (policy_mcp.PolicyFastMCP).
+memory_stats) over 3 ES indices. No LLM by default: write intelligence lives in the
+mini memory-keeper, and es_backend has two opt-in Claude calls. Provenance is stamped
+SERVER-SIDE from the auth-proxy's verified X-Verified-* headers (identity.py), never
+from tool args. Every tools/call first passes the per-client CLIENT_POLICY gate
+(policy_mcp.PolicyFastMCP).
 
 Stateful streamable-HTTP (NOT stateless) — the claude.ai connector requires an
 Mcp-Session-Id on initialize (2026-07-02 production finding). Single-worker

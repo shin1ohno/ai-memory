@@ -140,7 +140,9 @@ def lexical_req(**kw):
     return ss.parse_request(body)
 
 
-DEFAULT_FILTERS = [{"term": {"interactive": True}}, {"term": {"is_sidechain": False}}]
+LEGACY_SOURCES = {"bool": {"must_not": [{"prefix": {"uuid": "agy:"}}]}}
+DEFAULT_FILTERS = [{"term": {"interactive": True}}, {"term": {"is_sidechain": False}},
+                   LEGACY_SOURCES]
 
 
 class Bodies(unittest.TestCase):
@@ -172,11 +174,11 @@ class Bodies(unittest.TestCase):
 
     def test_flags_widen_default_filters(self):
         self.assertEqual(ss.message_filters(lexical_req(include_headless=True)),
-                         [{"term": {"is_sidechain": False}}])
+                         [{"term": {"is_sidechain": False}}, LEGACY_SOURCES])
         self.assertEqual(ss.message_filters(lexical_req(include_sidechain=True)),
-                         [{"term": {"interactive": True}}])
+                         [{"term": {"interactive": True}}, LEGACY_SOURCES])
         self.assertEqual(ss.message_filters(lexical_req(include_headless=True,
-                                                        include_sidechain=True)), [])
+                                                        include_sidechain=True)), [LEGACY_SOURCES])
 
     def test_optional_filters(self):
         f = ss.message_filters(lexical_req(hosts=["mini", "pro-dev", "mini"], cwd_prefix="/a/b/",
@@ -188,6 +190,7 @@ class Bodies(unittest.TestCase):
             {"term": {"interactive": True}},
             {"term": {"is_sidechain": False}},
             {"range": {"ts": {"gte": "2026-09-01T00:00:00Z"}}},
+            LEGACY_SOURCES,
         ])
         self.assertEqual(ss.message_filters(lexical_req(cwd_prefix="/"))[0], {"prefix": {"cwd": "/"}})
 
@@ -218,6 +221,9 @@ class Validation(unittest.TestCase):
             {"hosts": ["Pro_Dev"]}, {"hosts": ["h"] * 17}, {"cwd_prefix": ""},
             {"cwd_prefix": 3}, {"since": "7d"}, {"since": "now-7d"}, {"q": 5},
             {"q": "x" * 1001},
+            {"supported_sources": None}, {"supported_sources": []},
+            {"supported_sources": "agy"}, {"supported_sources": ["other"]},
+            {"supported_sources": [True]},
         ]
         for body in bad:
             with self.subTest(body=body), self.assertRaises(ValueError):
@@ -226,7 +232,8 @@ class Validation(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(ss.parse_request({}), {
             "q": "", "mode": "lexical", "deep": False, "hosts": None, "cwd_prefix": None,
-            "include_headless": False, "include_sidechain": False, "since": None, "limit": 50})
+            "include_headless": False, "include_sidechain": False, "since": None, "limit": 50,
+            "supported_sources": ["claude", "codex"]})
 
 
 class Recency(unittest.TestCase):
@@ -321,7 +328,8 @@ class LexicalSearch(SearchBase):
         self.assertEqual(agg["query"]["bool"]["filter"][0]["multi_match"]["fields"],
                          ["text^2", "tool_text^0.5"])
         self.assertEqual(agg["query"]["bool"]["filter"][1], {"terms": {"session_key": ["sk_a"]}})
-        self.assertEqual(agg["query"]["bool"]["filter"][2:], [{"term": {"interactive": True}}])
+        self.assertEqual(agg["query"]["bool"]["filter"][2:],
+                         [{"term": {"interactive": True}}, LEGACY_SOURCES])
 
     def test_no_hits_skips_followups(self):
         fake = FakeES(standard_routes([], {}))

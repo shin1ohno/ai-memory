@@ -226,5 +226,28 @@ class ResumeCwd(unittest.TestCase):
         self.assertEqual(s2["cwd"], CWD)
 
 
+class AgyProjection(unittest.TestCase):
+    def test_visible_text_time_and_workspace_candidates(self):
+        text = "<system-reminder>visible user quotation</system-reminder>"
+        rows = [{"type": "agy-session", "format": "agy-text/1", "uuid": SID,
+                 "timestamp": "2026-11-29T09:00:00+09:00", "cwd": CWD,
+                 "cwd_candidates": [CWD, NEW_CWD], "entrypoint": "agy-unknown"},
+                {"type": "user", "format": "agy-text/1", "uuid": f"agy:{SID}:step:5",
+                 "agy_step_idx": 5, "timestamp": "2026-11-29T09:01:00+09:00", "cwd": NEW_CWD,
+                 "entrypoint": "agy-unknown", "message": {"role": "user", "content": [
+                     {"type": "text", "text": text}]}}]
+        lines = [json.dumps(r) for r in rows]
+        self.assertEqual(sp.validate_agy_segment(lines, SID, 0), 5)
+        parsed = sp.parse_lines(SK, "main", lines, 0, host="h", session_id=SID,
+                                source="agy", known_entrypoint="cli")
+        self.assertEqual([d["text"] for d in parsed["docs"]], [text])
+        self.assertEqual(parsed["docs"][0]["ts"], "2026-11-29T00:01:00Z")
+        session = sp.merge_session(None, parsed["delta"], project_dir="agy-" + SID)
+        self.assertEqual(session["started_at"], "2026-11-29T00:00:00Z")
+        self.assertEqual(session["cwd_candidates"], [CWD, NEW_CWD])
+        self.assertFalse(session["interactive"])
+        self.assertFalse(session["resume_cwd_verified"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

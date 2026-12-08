@@ -38,6 +38,7 @@ import time
 from datetime import datetime, timezone
 
 import scoring
+import sessions_parse
 
 SESSION_INDEX = os.environ.get("SESSION_INDEX", "memory-session")
 MESSAGE_INDEX = os.environ.get("SESSION_MESSAGE_INDEX", "memory-session-message")
@@ -107,6 +108,11 @@ def _es_unavailable(msg: str) -> Exception:
 def _not_found() -> Exception:
     cls = getattr(_app(), "HTTPError", None) or _LocalHTTPError
     return cls(404, "not_found")
+
+
+def _unsupported_source() -> Exception:
+    cls = getattr(_app(), "HTTPError", None) or _LocalHTTPError
+    return cls(409, "unsupported_source")
 
 
 def _log(msg: str) -> None:
@@ -179,6 +185,10 @@ def parse_request(body) -> dict:
     if since is not None:
         if not isinstance(since, str) or not SINCE_RE.match(since):
             raise ValueError("since must be an ISO 8601 timestamp")
+    sources = body.get("supported_sources", ["claude", "codex"])
+    if (not isinstance(sources, list) or not sources or len(sources) > 3
+            or not all(isinstance(s, str) and s in ("claude", "codex", "agy") for s in sources)):
+        raise ValueError("supported_sources must be a nonempty list of claude, codex, agy")
     return {
         "q": _query_string(body.get("q")),
         "mode": mode,
@@ -189,6 +199,7 @@ def parse_request(body) -> dict:
         "include_sidechain": _bool(body, "include_sidechain", False),
         "since": since,
         "limit": limit,
+        "supported_sources": sorted(set(sources)),
     }
 
 
@@ -205,6 +216,22 @@ def _cwd_clause(prefix: str) -> dict:
                      "minimum_should_match": 1}}
 
 
+def source_filters(req: dict, *, messages: bool) -> list:
+    if messages:
+        families = {"agy": {"prefix": {"uuid": "agy:"}},
+                    "codex": {"prefix": {"uuid": "codex-"}}}
+    else:
+        families = {s: {"bool": {"should": [{"prefix": {"project_dir": s + "-"}},
+                                            {"prefix": {"entrypoint": s + "-"}}],
+                                  "minimum_should_match": 1}}
+                    for s in ("agy", "codex")}
+    sources = req["supported_sources"]
+    if "claude" in sources:
+        excluded = [clause for s, clause in families.items() if s not in sources]
+        return [{"bool": {"must_not": excluded}}] if excluded else []
+    return [{"bool": {"should": [families[s] for s in sources], "minimum_should_match": 1}}]
+
+
 def message_filters(req: dict) -> list:
     """Filters on message docs; host, cwd and interactive are copied onto each
     message (§7.1.2), so they run without a join."""
@@ -219,7 +246,7 @@ def message_filters(req: dict) -> list:
         f.append({"term": {"is_sidechain": False}})
     if req["since"]:
         f.append({"range": {"ts": {"gte": req["since"]}}})
-    return f
+    return f + source_filters(req, messages=True)
 
 
 def session_filters(req: dict) -> list:
@@ -233,7 +260,7 @@ def session_filters(req: dict) -> list:
         f.append({"term": {"interactive": True}})
     if req["since"]:
         f.append({"range": {"updated_at": {"gte": req["since"]}}})
-    return f
+    return f + source_filters(req, messages=False)
 
 
 def _fields(deep: bool) -> list:
@@ -535,7 +562,7 @@ async def search(es, body, caller) -> dict:
     return out
 
 
-async def preview(es, session_key: str, q: str, caller) -> dict:
+async def preview(es, session_key: str, q: str, caller, source_format=None) -> dict:
     q = _query_string(q)
     try:
         resp = await es._es.request("GET", f"/{SESSION_INDEX}/_doc/{session_key}")
@@ -552,6 +579,8 @@ async def preview(es, session_key: str, q: str, caller) -> dict:
     src = doc.get("_source") if isinstance(doc, dict) and doc.get("found") else None
     if not isinstance(src, dict) or src.get("purged_at") is not None:
         raise _not_found()
+    if sessions_parse.is_agy_session(src) and source_format != "agy-text/1":
+        raise _unsupported_source()
     session = _public(src, PREVIEW_FIELDS)
     session["session_key"] = session_key
     snippets = []

@@ -44,12 +44,13 @@ os.environ.update({
     "SESSION_SCOPE_POLICY": json.dumps({"rules": [{
         "match": {"grant": "client_credentials", "client_id": "session-search-pro-dev"},
         "host": "pro-dev", "scopes": ["sessions:ingest", "sessions:read", "sessions:purge"]}]}),
-    "MEMORY_AUDIENCES": "https://mcp.ohno.be/memory,memory",
+    "MEMORY_AUDIENCES": "https://mcp.ohno.be/memory/mcp,https://mcp.ohno.be/memory,memory",
     "ALLOWED_SUBS": "operator@example.com",
     "ALLOWED_CLIENT_IDS": ("memory-keeper,monitoring-prober,memory-mirror,"
                            "session-search-pro-dev,session-search-mini,session-search-neo"),
     "OIDC_ISSUER": "https://mcp.ohno.be",
     "PATH_PREFIX": "/memory",
+    "RESOURCE_ID": "https://mcp.ohno.be/memory/mcp",
     "MEMORY_MCP_METRICS_FILE": "",
     "MEMORY_PROXY_METRICS_FILE": "",
     "OTEL_TRACES_EXPORTER": "none",
@@ -352,6 +353,8 @@ class ServerUpstreamTest(unittest.TestCase):
         self.assertIn('"caller_host":"pro-dev"', steps["sessions GET /status"]["body"].replace(" ", ""))
         for e in steps.values():
             self.assertIsNone(e["location"], e["step"])
+        prm = json.loads(steps["GET /.well-known/oauth-protected-resource"]["body"])
+        self.assertEqual(prm["resource"], "https://mcp.ohno.be/memory/mcp")
 
 
 if __name__ == "__main__":
