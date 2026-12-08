@@ -1,6 +1,6 @@
 # C-SES-8: Archive objects
 
-Plan section 2.2. Python reference: `612b1cb` (unchanged at `17debf2`). Round-trip coverage: **covered**.
+Plan section 2.2. Python reference: `0d44015` (round-trip goldens captured at `612b1cb`/`17debf2`). Round-trip coverage: **covered**.
 
 ## Contract
 
@@ -22,17 +22,22 @@ In detail, as the round trip checks it against both backends (`SESSION_ARCHIVE_B
 - A chunk whose bytes do not match its sha256, an object that is not zstd, or one that expands past
   5 MiB: 409 `archive_tampered`. A missing segment object: 409 `archive_incomplete`, and the session doc's
   `archive_complete` becomes false (it stays 409 after the object comes back). A missing side file: 409
-  `archive_incomplete`. The store answering 5xx: 503 `archive_unavailable`.
+  `archive_incomplete`. The store answering any status of 400 or above other than 404 (5xx, and also 4xx
+  such as 403), or not answering: 503 `archive_unavailable`.
 - s3: virtual-hosted `https://<bucket>.s3.<region>.amazonaws.com`, every request SigV4 header-signed over
   `host;x-amz-content-sha256;x-amz-date` with the body's sha256; ListObjectsV2 with continuation tokens.
   gcs: `https://storage.googleapis.com` JSON API (`uploadType=media` upload, `alt=media` read, paged
-  list), with a bearer token fetched once from the metadata server (`Metadata-Flavor: Google`).
+  list), with a bearer token from the metadata server (`Metadata-Flavor: Google`), cached and fetched
+  again 60 s before its `expires_in` runs out.
+- agy sessions (C-SES-6) have no archive: `GET /archive`, `GET /archive/tool-results` and `POST /blob` on
+  one answer 409 `unsupported_source`.
 
 ## Python reference
 
 - `memory-mcp/sessions_archive.py:75-145` (names, compress, bounded decompress)
+- `memory-mcp/sessions_archive.py:152-158` (storage status to error)
 - `memory-mcp/sessions_archive.py:162-298` (GCS and S3 backends), `memory-mcp/sessions_sigv4.py:81-93`
-- `memory-mcp/sessions_app.py:736-745,1316-1403 (archive reads; handlers at 1367, 1377)`
+- `memory-mcp/sessions_app.py:736-745,1343-1447 (archive reads; handlers at 1401, 1412; agy refusal at 1343)`
 
 ## Test
 
