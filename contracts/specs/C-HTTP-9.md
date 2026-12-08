@@ -1,6 +1,6 @@
 # C-HTTP-9: Listener and path forwarding
 
-Plan section 2.2. Python reference: `612b1cb`. Round-trip coverage: **partial**.
+Plan section 2.2. Python reference: `0d44015` (round-trip goldens captured at `612b1cb`/`17debf2`). Round-trip coverage: **partial**.
 
 ## Contract
 
@@ -10,9 +10,9 @@ unchanged. Redirects from the upstream go back to the client as is (not followed
 
 ## Python reference
 
-- `auth-proxy/proxy.py:68,472,527-538,624`
+- `auth-proxy/proxy.py:67-68,493,551-559,645`
 - `systemd/memory-v2-proxy.service:16-17`
-- `home-monitor:devices.tf:398`
+- `home-monitor:devices.tf:405@c1163ab (memory_upstream_servers)`
 
 ## Test
 

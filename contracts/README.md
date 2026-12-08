@@ -4,6 +4,8 @@ The contracts a replacement implementation must keep, one file per contract ID u
 are those of the Rust migration plan, section 2. Each spec states the contract, points at the Python
 implementation it was read from (`612b1cb`, `path:line`), and names the round-trip case that checks it.
 
+A spec whose header names `0d44015` describes main at that commit, and its `path:line` references are at `0d44015`; the round-trip goldens were captured at `612b1cb`/`17debf2`.
+
 `setup:` refers to the shin1ohno/setup repository, `session-search:` and `home-monitor:` to those
 repositories.
 

@@ -1,6 +1,6 @@
 # C-HTTP-1: CORS preflight
 
-Plan section 2.2. Python reference: `612b1cb`. Round-trip coverage: **covered**.
+Plan section 2.2. Python reference: `0d44015` (round-trip goldens captured at `612b1cb`/`17debf2`). Round-trip coverage: **covered**.
 
 ## Contract
 
@@ -12,7 +12,7 @@ Plan section 2.2. Python reference: `612b1cb`. Round-trip coverage: **covered**.
 ## Python reference
 
 - `auth-proxy/proxy.py:305-311 (CORS_HEADERS)`
-- `auth-proxy/proxy.py:375-377`
+- `auth-proxy/proxy.py:397-399`
 
 ## Test
 
