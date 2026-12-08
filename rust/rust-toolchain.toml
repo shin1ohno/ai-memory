@@ -1,0 +1,5 @@
+# Pinned per migration plan 3 (MSRV of rmcp and jsonwebtoken is 1.88). Changed by humans.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

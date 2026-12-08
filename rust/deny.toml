@@ -1,0 +1,42 @@
+# cargo-deny policy for the Rust workspace (migration plan 3, "供給網"). Human-applied.
+# Run: cargo deny --manifest-path rust/Cargo.toml check
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# Any RustSec advisory or yanked version in the graph fails the check; an exception is
+# added here by a human with the advisory id and the reason.
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.93
+# The allow list covers the later waves' crates too; unused entries are expected.
+unused-allowed-license = "allow"
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "OpenSSL",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[licenses.private]
+# The workspace's own crates are publish = false and carry no license field.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
