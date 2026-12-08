@@ -117,3 +117,42 @@ jobs:
 
       - name: Audit hash-locked dependencies
         run: make audit
+
+      # The contract suite (contracts/README.md) against this checkout's Python services.
+      # The suite itself uses fakes only: no network beyond the runner's loopback. C-SES-5 runs
+      # the ccs CLI at the commit tests/http_roundtrip/ccs_pin.json names, fetched here first.
+      - name: HTTP round trip (contracts)
+        run: |
+          commit=$(python3 -c 'import json; print(json.load(open("tests/http_roundtrip/ccs_pin.json"))["commit"])')
+          if ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then echo "ccs_pin.json: not a commit id" >&2; exit 1; fi
+          ccs="$RUNNER_TEMP/session-search"
+          git init -q "$ccs"
+          git -C "$ccs" fetch -q --depth 1 https://github.com/shin1ohno/session-search "$commit"
+          HTTP_ROUNDTRIP_CCS_REPO="$ccs" make test-http
+
+      # rustup is preinstalled on the runner; with no argument it installs the toolchain
+      # rust/rust-toolchain.toml names. No toolchain action: Actions are allow-listed.
+      - name: Rust toolchain
+        run: |
+          if [ ! -f rust/Cargo.toml ]; then echo "no rust/Cargo.toml yet"; exit 0; fi
+          cd rust
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Rust build, tests and lints
+        run: make rust-build rust-test rust-lint
+
+      # cargo-deny from its release, checked against the sha256 published with it.
+      - name: Rust supply chain (cargo-deny)
+        env:
+          CARGO_DENY_VERSION: 0.20.2
+          CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+        run: |
+          if [ ! -f rust/Cargo.toml ]; then echo "no rust/Cargo.toml yet"; exit 0; fi
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$name.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          PATH="$RUNNER_TEMP/$name:$PATH" make rust-deny

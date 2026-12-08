@@ -26,7 +26,8 @@ SH_SUITES = $(sort $(wildcard tests/test_*.sh))
 # The proxy's suites need its own wheels, so they run under the proxy venv.
 PROXY_SUITES = $(sort $(wildcard auth-proxy/test_*.py))
 
-.PHONY: venv venv-proxy test test-affected check-distribution test-proxy-import test-mirror-hook test-http
+.PHONY: venv venv-proxy test test-affected check-distribution test-proxy-import test-mirror-hook test-http \
+        rust-build rust-test rust-lint rust-deny
 
 venv: $(VENV_STAMP)
 venv-proxy: $(PROXY_STAMP)
@@ -84,11 +85,35 @@ test-mirror-hook:
 	echo "=== RUN hooks/test-mirror-file-memory.sh"; \
 	bash hooks/test-mirror-file-memory.sh hooks/mirror-file-memory.rb
 
-# Not part of test or test-affected, and not wired into CI (C26 does that).
+# The language-independent contract suite (contracts/README.md) against the Python
+# implementation of this checkout. Not part of test or test-affected: ci.yml runs it as its
+# own step. It starts the server from .venv and the proxy from .venv-proxy, so it needs both.
 test-http:
 	@if [ ! -f tests/http_roundtrip/run.py ]; then echo "make test-http: tests/http_roundtrip/run.py does not exist" >&2; exit 1; fi
-	@$(MAKE) --no-print-directory venv
+	@$(MAKE) --no-print-directory venv venv-proxy
 	$(VENV_PY) tests/http_roundtrip/run.py
+
+# The Rust workspace. cargo runs inside rust/ so that rust/rust-toolchain.toml selects the
+# pinned toolchain; `--manifest-path rust/Cargo.toml` from the repository root would run the
+# default toolchain instead. Each target says so and exits 0 while rust/ has no workspace.
+RUST_DIR := rust
+RUST_GUARD = if [ ! -f $(RUST_DIR)/Cargo.toml ]; then echo "make $@: no $(RUST_DIR)/Cargo.toml yet"; exit 0; fi
+
+rust-build:
+	@$(RUST_GUARD); cd $(RUST_DIR) && cargo build --locked --workspace --all-targets
+
+rust-test:
+	@$(RUST_GUARD); cd $(RUST_DIR) && cargo test --locked --workspace
+
+# rmcp may be imported by rust/crates/mcp-adapter only (migration plan 3, isolation).
+rust-lint:
+	@$(RUST_GUARD); cd $(RUST_DIR) && cargo fmt --all --check && \
+	  cargo clippy --locked --workspace --all-targets -- -D warnings
+	@if git grep -nE '\brmcp::' -- 'rust/crates/' ':!rust/crates/mcp-adapter/'; then \
+	  echo "make rust-lint: rmcp is imported outside rust/crates/mcp-adapter" >&2; exit 1; fi
+
+rust-deny:
+	@$(RUST_GUARD); cd $(RUST_DIR) && cargo deny check
 
 # The audit tool is isolated from the runtime dependency graph.
 .PHONY: audit
