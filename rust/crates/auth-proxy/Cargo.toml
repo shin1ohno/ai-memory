@@ -1,0 +1,27 @@
+[package]
+name = "ai-memory-auth-proxy"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "JWT-verifying reverse proxy in front of the memory server"
+
+[[bin]]
+name = "ai-memory-auth-proxy"
+path = "src/main.rs"
+
+[dependencies]
+contracts.workspace = true
+telemetry.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
+tower.workspace = true
+tower-http = { workspace = true, features = ["limit", "timeout", "trace"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
+jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+bytes.workspace = true
+http-body-util.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

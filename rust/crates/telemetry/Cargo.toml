@@ -1,0 +1,19 @@
+[package]
+name = "ai-memory-telemetry"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "OpenTelemetry setup shared by the services; inert unless OTEL_EXPORTER_OTLP_ENDPOINT is set"
+
+[lib]
+name = "telemetry"
+path = "src/lib.rs"
+
+[dependencies]
+opentelemetry.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["trace"] }
+opentelemetry-otlp = { workspace = true, features = ["http-proto", "reqwest-blocking-client", "trace"] }
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }

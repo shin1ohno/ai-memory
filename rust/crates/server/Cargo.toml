@@ -1,0 +1,28 @@
+[package]
+name = "ai-memory-server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "MCP tools and the session search API behind the auth proxy"
+
+[[bin]]
+name = "ai-memory-server"
+path = "src/main.rs"
+
+[dependencies]
+contracts.workspace = true
+memory-core.workspace = true
+mcp-adapter.workspace = true
+sessions.workspace = true
+telemetry.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
+tower.workspace = true
+tower-http = { workspace = true, features = ["limit", "trace"] }
+reqwest = { workspace = true, features = ["rustls"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+bytes.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "ai-memory-mcp-adapter"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The only crate that imports rmcp: MCP Streamable HTTP over the frozen tool contract"
+
+[lib]
+name = "mcp_adapter"
+path = "src/lib.rs"
+
+[dependencies]
+contracts.workspace = true
+memory-core.workspace = true
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+tower.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+bytes.workspace = true
+http-body-util.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

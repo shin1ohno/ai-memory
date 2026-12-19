@@ -4,7 +4,17 @@
 # the ones it uses with `workspace = true`, so adding a crate never chooses a version.
 [workspace]
 resolver = "3"
-members = ["crates/contracts", "crates/memory-core"]
+members = [
+  "crates/contracts",
+  "crates/memory-core",
+  "crates/noop",
+  "crates/auth-proxy",
+  "crates/telemetry",
+  "crates/mcp-adapter",
+  "crates/server",
+  "crates/sessions",
+  "crates/session-maint",
+]
 
 [workspace.package]
 edition = "2024"
@@ -12,8 +22,14 @@ rust-version = "1.99"
 publish = false
 
 [workspace.dependencies]
+# The workspace's own crates, so a crate names a sibling with `workspace = true` too.
+contracts = { package = "ai-memory-contracts", version = "0.1.0", path = "crates/contracts" }
+memory-core = { package = "ai-memory-core", version = "0.1.0", path = "crates/memory-core" }
+telemetry = { package = "ai-memory-telemetry", version = "0.1.0", path = "crates/telemetry" }
+mcp-adapter = { package = "ai-memory-mcp-adapter", version = "0.1.0", path = "crates/mcp-adapter" }
+sessions = { package = "ai-memory-sessions", version = "0.1.0", path = "crates/sessions" }
 # W1
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.154"
 # W3: auth-proxy and telemetry
 axum = "0.8.9"
@@ -36,9 +52,16 @@ opentelemetry-otlp = { version = "0.33.1", default-features = false }
 tracing-opentelemetry = "0.34.0"
 # W4a: MCP adapter (rmcp is imported by rust/crates/mcp-adapter only, plan 3)
 rmcp = { version = "=3.9.0", default-features = false }
+# Shared by the HTTP crates (auth-proxy, mcp-adapter, server); versions match what axum, hyper
+# and rmcp already resolve, so these add no second copy to the graph.
+bytes = "1.12.2"
+http-body-util = "0.1.5"
+futures-util = { version = "0.3.34", default-features = false }
 # W4b: sessions
 regex = "1.13.1"
 zstd = "0.14.3"
+# The tool-results archive (C-SES-8); xattr and permission handling stay off.
+tar = { version = "0.4.47", default-features = false }
 flate2 = "1.1.11"
 
 [profile.release]
