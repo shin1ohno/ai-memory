@@ -74,19 +74,20 @@ jobs:
           cargo install cargo-auditable --locked --version "$CARGO_AUDITABLE_VERSION"
 
       - name: Build
+        working-directory: rust
         env:
           NAMES: ${{ steps.manifest.outputs.names }}
         run: |
           bins=()
           for n in $NAMES; do bins+=(--bin "$n"); done
-          cargo auditable build --manifest-path rust/Cargo.toml --release --locked --target "$TARGET" "${bins[@]}"
-          mkdir dist
+          cargo auditable build --release --locked --target "$TARGET" "${bins[@]}"
+          mkdir -p ../dist
           for n in $NAMES; do
-            install -m 755 "rust/target/$TARGET/release/$n" "dist/$n"
-            "dist/$n" --version
+            install -m 755 "target/$TARGET/release/$n" "../dist/$n"
+            "../dist/$n" --version
           done
-          (cd dist && sha256sum -- $NAMES > SHA256SUMS)
-          cat dist/SHA256SUMS
+          (cd ../dist && sha256sum -- $NAMES > SHA256SUMS)
+          cat ../dist/SHA256SUMS
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
