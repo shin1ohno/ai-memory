@@ -1360,3 +1360,235 @@ async fn remask_put_session_unavailable_rolls_back_and_stats_failure_exits_1() {
     }
     assert_eq!(archive.get_raw(n1).unwrap(), seg1_raw);
 }
+
+#[tokio::test]
+async fn remask_preserves_unredacted_lines_and_rejects_unroundtrippable_numbers() {
+    let mut env = Env::new();
+    env.insert(
+        "SESSION_REDACT_KEY_FILE".into(),
+        "/tmp/fake-redact.key".into(),
+    );
+    let (maint, es, _, archive, _) = build_maint(env.clone());
+
+    // Line 1 has non-canonical spacing and a large number, no secret -> must be preserved verbatim.
+    // Line 2 has a secret -> gets redacted and canonicalized.
+    let raw_seg = b"{  \"big\": 123456789012345678901234567890, \"text\": \"clean\"  }\n{\"text\":\"has SECRET\"}\n";
+    let seg_name = "sessions/pro-dev/s-pres/g0/000000000000.jsonl.zst";
+    archive.put_raw(seg_name, FakeArchiveCodec.compress(raw_seg).unwrap());
+    es.insert(
+        "memory-session",
+        "s-pres",
+        json!({
+            "session_key": "s-pres",
+            "host": "pro-dev",
+            "updated_at": "2026-12-19T00:00:00Z",
+            "redact_version": "r1",
+            "archive_chunks": [
+                { "generation": 0, "offset": 0, "archived": true, "sha256": sha256_hex(raw_seg), "bytes": raw_seg.len() }
+            ]
+        }),
+    );
+
+    let counts = maint.run_once(1_760_000_000.0).await;
+    assert_eq!(counts.errors, 0);
+    let updated = FakeArchiveCodec
+        .decompress(&archive.get_raw(seg_name).unwrap(), 4096)
+        .unwrap();
+    let updated_str = std::str::from_utf8(&updated).unwrap();
+    assert!(
+        updated_str
+            .starts_with("{  \"big\": 123456789012345678901234567890, \"text\": \"clean\"  }\n")
+    );
+    assert!(updated_str.contains("[REDACTED:secret]"));
+
+    // A line that *needs* redaction AND has a number serde_json cannot round-trip -> error, left unchanged.
+    let (maint2, es2, _, archive2, _) = build_maint(env);
+    let bad_seg = b"{\"big\": 123456789012345678901234567890, \"text\": \"has SECRET\"}\n";
+    let bad_raw = FakeArchiveCodec.compress(bad_seg).unwrap();
+    let bad_name = "sessions/pro-dev/s-badnum/g0/000000000000.jsonl.zst";
+    archive2.put_raw(bad_name, bad_raw.clone());
+    es2.insert(
+        "memory-session",
+        "s-badnum",
+        json!({
+            "session_key": "s-badnum",
+            "host": "pro-dev",
+            "updated_at": "2026-12-19T00:00:00Z",
+            "redact_version": "r1",
+            "archive_chunks": [
+                { "generation": 0, "offset": 0, "archived": true, "sha256": sha256_hex(bad_seg), "bytes": bad_seg.len() }
+            ]
+        }),
+    );
+    let counts2 = maint2.run_once(1_760_000_000.0).await;
+    assert_eq!(counts2.errors, 1);
+    assert_eq!(counts2.remasked_sessions, 0);
+    assert_eq!(archive2.get_raw(bad_name).unwrap(), bad_raw);
+}
+
+#[tokio::test]
+async fn expire_checks_host_before_journal_and_put() {
+    let now = 1_760_000_000.0;
+    let cutoff = now - (365 * DAY_SECS) as f64;
+    let (maint, es, _, _, journal) = build_maint(Env::new());
+    es.insert(
+        "memory-session",
+        "no-host",
+        json!({
+            "session_key": "no-host",
+            "updated_at": format_iso(cutoff - 60.0),
+            "redact_version": "r2",
+        }),
+    );
+    let counts = maint.run_once(now).await;
+    assert_eq!(counts.errors, 1);
+    assert_eq!(counts.expired_sessions, 0);
+    assert!(journal.entries.lock().unwrap().is_empty());
+    assert!(
+        es.get("memory-session", "no-host")
+            .unwrap()
+            .source
+            .get("purged_at")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn config_underscores_and_days_overflow() {
+    let mut env = Env::new();
+    env.insert("SESSION_RETENTION_DAYS".into(), "1_000".into());
+    env.insert("SESSION_MARKER_DAYS".into(), "1__0".into());
+    let cfg = MaintConfig::from_env(&env);
+    assert_eq!(cfg.retention_days, 1000);
+    assert_eq!(cfg.marker_days, 30);
+
+    let mut ov_env = Env::new();
+    ov_env.insert("SESSION_RETENTION_DAYS".into(), i64::MAX.to_string());
+    ov_env.insert("SESSION_MARKER_DAYS".into(), i64::MAX.to_string());
+    let (maint, _, _, _, _) = build_maint(ov_env);
+    let counts = maint.run_once(1_760_000_000.0).await;
+    assert_eq!(counts.errors, 2);
+}
+
+#[tokio::test]
+async fn failure_switches_unparsable_dates_and_pagination_past_200() {
+    // Search failure
+    {
+        let (maint, es, _, _, _) = build_maint(Env::new());
+        es.state.lock().unwrap().fail_search_index = Some("memory-session".into());
+        let counts = maint.run_once(1_760_000_000.0).await;
+        // retention, markers, remask all fail on memory-session search
+        assert_eq!(counts.errors, 3);
+    }
+
+    // Bulk failure, bulk conflict, archive get failure
+    {
+        let mut env = Env::new();
+        env.insert(
+            "SESSION_REDACT_KEY_FILE".into(),
+            "/tmp/fake-redact.key".into(),
+        );
+        let (maint, es, _, archive, _) = build_maint(env.clone());
+        es.state.lock().unwrap().fail_bulk = true;
+        es.insert(
+            "memory-session",
+            "s-bf",
+            json!({ "session_key": "s-bf", "host": "pro-dev", "redact_version": "r1" }),
+        );
+        es.insert(
+            "memory-session-message",
+            "m-bf",
+            json!({ "session_key": "s-bf", "text": "hi", "redact_version": "r1" }),
+        );
+        assert_eq!(maint.run_once(1_760_000_000.0).await.errors, 1);
+
+        let (maint_c, es_c, _, _, _) = build_maint(env.clone());
+        es_c.state
+            .lock()
+            .unwrap()
+            .bulk_conflict_ids
+            .insert("m-bc".into());
+        es_c.insert(
+            "memory-session",
+            "s-bc",
+            json!({ "session_key": "s-bc", "host": "pro-dev", "redact_version": "r1" }),
+        );
+        es_c.insert(
+            "memory-session-message",
+            "m-bc",
+            json!({ "session_key": "s-bc", "text": "hi", "redact_version": "r1" }),
+        );
+        let c = maint_c.run_once(1_760_000_000.0).await;
+        assert_eq!(c.errors, 0);
+        assert_eq!(c.remasked_sessions, 0);
+
+        let (maint_g, es_g, _, archive_g, _) = build_maint(env);
+        archive_g.state.lock().unwrap().fail_get = true;
+        es_g.insert(
+            "memory-session",
+            "s-fg",
+            json!({
+                "session_key": "s-fg",
+                "host": "pro-dev",
+                "redact_version": "r1",
+                "archive_chunks": [{ "generation": 0, "offset": 0, "archived": true, "sha256": "00", "bytes": 1 }]
+            }),
+        );
+        assert_eq!(maint_g.run_once(1_760_000_000.0).await.errors, 1);
+        let _ = archive;
+    }
+
+    // Archive list failure
+    {
+        let now = 1_760_000_000.0;
+        let cutoff = now - (365 * DAY_SECS) as f64;
+        let (maint, es, _, archive, _) = build_maint(Env::new());
+        archive.state.lock().unwrap().fail_list = true;
+        es.insert(
+            "memory-session",
+            "s-fl",
+            json!({
+                "session_key": "s-fl",
+                "host": "pro-dev",
+                "updated_at": format_iso(cutoff - 60.0),
+                "redact_version": "r2",
+            }),
+        );
+        // 1 error in expire_sessions (list) + 1 error in sweep_markers (list)
+        assert_eq!(maint.run_once(now).await.errors, 2);
+    }
+
+    // Unparsable updated_at / purged_at & pagination past 200
+    {
+        let now = 1_760_000_000.0;
+        let cutoff = now - (365 * DAY_SECS) as f64;
+        let (maint, es, _, _, _) = build_maint(Env::new());
+        es.insert(
+            "memory-session",
+            "bad-upd",
+            json!({ "session_key": "bad-upd", "host": "pro-dev", "updated_at": "not-a-ts", "redact_version": "r2" }),
+        );
+        es.insert(
+            "memory-session",
+            "bad-purged",
+            json!({ "session_key": "bad-purged", "host": "pro-dev", "purged_at": "not-a-ts", "redact_version": "r2" }),
+        );
+        for i in 0..205 {
+            es.insert(
+                "memory-session",
+                &format!("p-{i:03}"),
+                json!({
+                    "session_key": format!("p-{i:03}"),
+                    "host": "pro-dev",
+                    "updated_at": format_iso(cutoff - 60.0),
+                    "redact_version": "r2",
+                }),
+            );
+        }
+        let counts = maint.run_once(now).await;
+        assert_eq!(counts.errors, 0);
+        assert_eq!(counts.expired_sessions, 205);
+        assert!(es.get("memory-session", "bad-upd").is_some());
+        assert!(es.get("memory-session", "bad-purged").is_some());
+    }
+}

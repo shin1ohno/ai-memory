@@ -62,6 +62,39 @@ fn env_str(env: &Env, key: &str, default: &str) -> String {
 
 fn env_i64(env: &Env, key: &str, default: i64) -> i64 {
     env.get(key)
-        .and_then(|s| s.trim().parse::<i64>().ok())
+        .and_then(|s| parse_python_int(s))
         .unwrap_or(default)
+}
+
+/// Parse an integer string following Python `int()` rules (whitespace, optional sign,
+/// single underscores between digits).
+fn parse_python_int(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let (sign, digits) = if let Some(rest) = s.strip_prefix('+') {
+        ("", rest)
+    } else if let Some(rest) = s.strip_prefix('-') {
+        ("-", rest)
+    } else {
+        ("", s)
+    };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(sign.len() + digits.len());
+    cleaned.push_str(sign);
+    let mut prev_underscore = false;
+    for b in digits.bytes() {
+        if b == b'_' {
+            if prev_underscore {
+                return None;
+            }
+            prev_underscore = true;
+        } else if b.is_ascii_digit() {
+            prev_underscore = false;
+            cleaned.push(b as char);
+        } else {
+            return None;
+        }
+    }
+    cleaned.parse::<i64>().ok()
 }

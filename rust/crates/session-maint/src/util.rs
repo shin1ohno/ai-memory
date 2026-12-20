@@ -222,6 +222,57 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+/// Return `true` if `line` contains a JSON number token that `serde_json::Value` cannot
+/// round-trip losslessly (e.g. an integer outside `i64`/`u64` that degrades to `f64`, or
+/// a number that fails `serde_json` parsing).
+pub fn has_unroundtrippable_number(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escape = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'-' || b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(tok) else {
+                return true;
+            };
+            let is_int_token = !tok.contains(['.', 'e', 'E']);
+            if is_int_token && val.is_f64() {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

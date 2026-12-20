@@ -20,7 +20,9 @@ use tracing::{error, info, warn};
 
 use crate::config::MaintConfig;
 use crate::lock::{LockError, LockGuard};
-use crate::util::{DAY_SECS, format_iso, parse_iso, sha256_hex, version_num};
+use crate::util::{
+    DAY_SECS, format_iso, has_unroundtrippable_number, parse_iso, sha256_hex, version_num,
+};
 
 const SEARCH_PAGE: usize = 200;
 const REMASK_MESSAGE_PAGE: usize = 500;
@@ -320,7 +322,12 @@ where
         backend: Option<&S::Archive>,
         archive_ok: bool,
     ) -> Result<(), MaintErr> {
-        let cutoff_ts = now - (self.config.retention_days * DAY_SECS) as f64;
+        let retention_secs = self
+            .config
+            .retention_days
+            .checked_mul(DAY_SECS)
+            .ok_or(MaintErr::InvalidData("RetentionDaysOverflow"))?;
+        let cutoff_ts = now - retention_secs as f64;
         let query = json!({
             "bool": {
                 "filter": [{"range": {"updated_at": {"lt": format_iso(cutoff_ts)}}}],
@@ -375,6 +382,18 @@ where
             return Ok(());
         }
 
+        let host = if backend.is_some() {
+            let h = got
+                .source
+                .get("host")
+                .and_then(Value::as_str)
+                .ok_or(MaintErr::InvalidData("MissingHost"))?;
+            self.names.object_name(h, key, &ObjectKind::Prefix)?;
+            Some(h)
+        } else {
+            None
+        };
+
         self.journal.record(WriteOp::Expire, key)?;
         let purged = self.store.purged_form(&got.source, "retention");
         match self
@@ -388,13 +407,8 @@ where
         }
         run.counts.expired_sessions += 1;
 
-        if let Some(b) = backend {
-            let host = got
-                .source
-                .get("host")
-                .and_then(Value::as_str)
-                .ok_or(MaintErr::InvalidData("MissingHost"))?;
-            run.counts.expired_objects += self.delete_prefix(b, host, key).await?;
+        if let (Some(b), Some(h)) = (backend, host) {
+            run.counts.expired_objects += self.delete_prefix(b, h, key).await?;
         }
         run.counts.expired_messages += self.store.delete_messages(key, &MessageScope::All).await?;
 
@@ -427,7 +441,12 @@ where
         backend: Option<&S::Archive>,
         archive_ok: bool,
     ) -> Result<(), MaintErr> {
-        let marker_cutoff = now - (self.config.marker_days * DAY_SECS) as f64;
+        let marker_secs = self
+            .config
+            .marker_days
+            .checked_mul(DAY_SECS)
+            .ok_or(MaintErr::InvalidData("MarkerDaysOverflow"))?;
+        let marker_cutoff = now - marker_secs as f64;
         let query = json!({"exists": {"field": "purged_at"}});
         let mut seen = Vec::new();
         let mut page = 0;
@@ -759,8 +778,16 @@ where
             let rec: Json =
                 serde_json::from_str(line).map_err(|_| MaintErr::InvalidData("InvalidJson"))?;
             let (masked, _) = self.redactor.redact_record(&rec, key, version)?;
-            out.push_str(&self.segment_codec.canonical_line(&masked)?);
-            out.push('\n');
+            if masked == rec {
+                out.push_str(line);
+                out.push('\n');
+            } else {
+                if has_unroundtrippable_number(line) {
+                    return Err(MaintErr::InvalidData("UnrepresentableNumber"));
+                }
+                out.push_str(&self.segment_codec.canonical_line(&masked)?);
+                out.push('\n');
+            }
         }
         Ok(out.into_bytes())
     }
