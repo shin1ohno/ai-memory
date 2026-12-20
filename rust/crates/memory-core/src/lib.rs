@@ -11,6 +11,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod enrich;
+pub mod es;
+pub mod identity;
+pub mod policy;
+pub mod rerank;
+pub mod scoring;
+pub mod voyage;
+
 use std::fmt;
 use std::future::Future;
 
