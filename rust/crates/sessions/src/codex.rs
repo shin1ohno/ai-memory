@@ -118,7 +118,9 @@ impl CodexIndex for DefaultCodexIndex {
 }
 
 /// Format JSON with Python's default separators (`", "` and `": "`).
-fn python_json_dumps(v: &Value) -> String {
+/// When `sort_keys` is true, object keys are sorted explicitly so the output
+/// matches Python's `sort_keys=True` even when `serde_json/preserve_order` is enabled.
+fn python_json_dumps(v: &Value, sort_keys: bool) -> String {
     match v {
         Value::Null => "null".to_owned(),
         Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
@@ -130,20 +132,33 @@ fn python_json_dumps(v: &Value) -> String {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(&python_json_dumps(item));
+                out.push_str(&python_json_dumps(item, sort_keys));
             }
             out.push(']');
             out
         }
         Value::Object(map) => {
             let mut out = String::from("{");
-            for (i, (k, val)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
+            if sort_keys {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                for (i, (k, val)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap());
+                    out.push_str(": ");
+                    out.push_str(&python_json_dumps(val, sort_keys));
                 }
-                out.push_str(&serde_json::to_string(k).unwrap());
-                out.push_str(": ");
-                out.push_str(&python_json_dumps(val));
+            } else {
+                for (i, (k, val)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap());
+                    out.push_str(": ");
+                    out.push_str(&python_json_dumps(val, sort_keys));
+                }
             }
             out.push('}');
             out
@@ -303,7 +318,7 @@ impl CodexNormalizer for DefaultCodexNormalizer {
                 };
                 let args = match raw_args {
                     Some(Value::String(s)) => s.clone(),
-                    Some(v) => python_json_dumps(v),
+                    Some(v) => python_json_dumps(v, false),
                     None => "null".to_owned(),
                 };
                 let name = match payload.get("name") {
@@ -318,7 +333,7 @@ impl CodexNormalizer for DefaultCodexNormalizer {
             Some("function_call_output" | "custom_tool_call_output") => {
                 let output = match payload.get("output") {
                     Some(Value::String(s)) => s.clone(),
-                    Some(v) => python_json_dumps(v),
+                    Some(v) => python_json_dumps(v, false),
                     None => "null".to_owned(),
                 };
                 ("user", json!([{"type": "tool_result", "content": output}]))
@@ -329,7 +344,7 @@ impl CodexNormalizer for DefaultCodexNormalizer {
         let uid = match payload.get("id") {
             Some(Value::String(s)) if !s.is_empty() => s.clone(),
             _ => {
-                let dumped = python_json_dumps(rec);
+                let dumped = python_json_dumps(rec, true);
                 sha256_hex(format!("{position}{dumped}").as_bytes())
             }
         };
