@@ -461,6 +461,9 @@ impl<'a> StrictJsonParser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
             .map_err(|_| BadLine("invalid-json".to_owned()))?;
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BadLine("invalid-json".to_owned()));
+        }
         let val = u16::from_str_radix(s, 16).map_err(|_| BadLine("invalid-json".to_owned()))?;
         self.pos += 4;
         Ok(val)
@@ -981,6 +984,26 @@ impl SegmentSlots {
             s.waiters += 1;
         }
 
+        struct WaitGuard<'a> {
+            slots: &'a SegmentSlots,
+            caller_key: &'a str,
+            active: bool,
+        }
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut s = self.slots.state.lock().expect("slot state poisoned");
+                    s.waiters = s.waiters.saturating_sub(1);
+                    release_caller_count(&mut s.by_caller, self.caller_key);
+                }
+            }
+        }
+
+        let mut wait_guard = WaitGuard {
+            slots: self,
+            caller_key,
+            active: true,
+        };
         let deadline = Instant::now() + self.wait_timeout;
         loop {
             let notified = self.notify.notified();
@@ -989,6 +1012,7 @@ impl SegmentSlots {
                 if s.active < self.size {
                     s.waiters -= 1;
                     s.active += 1;
+                    wait_guard.active = false;
                     return Ok(SlotGuard {
                         slots: Arc::clone(self),
                         caller_key: caller_key.to_owned(),
@@ -997,9 +1021,6 @@ impl SegmentSlots {
             }
             let now = Instant::now();
             if now >= deadline {
-                let mut s = self.state.lock().expect("slot state poisoned");
-                s.waiters -= 1;
-                release_caller_count(&mut s.by_caller, caller_key);
                 return Err(HttpError {
                     status: 503,
                     code: contract_sessions::errors::BUSY.to_owned(),
@@ -1010,9 +1031,6 @@ impl SegmentSlots {
                 .await
                 .is_err()
             {
-                let mut s = self.state.lock().expect("slot state poisoned");
-                s.waiters -= 1;
-                release_caller_count(&mut s.by_caller, caller_key);
                 return Err(HttpError {
                     status: 503,
                     code: contract_sessions::errors::BUSY.to_owned(),
@@ -1723,10 +1741,19 @@ where
             });
         }
 
-        let path_secrets = self
+        let path_secrets = match self
             .redactor
             .detect_text(&jsonl_path, version, BLOB_MAX_CHARS)
-            .unwrap_or_default();
+        {
+            Ok(secrets) => secrets,
+            Err(RedactError::Aborted) => return Err(HttpError::new(413, "too_expensive")),
+            Err(RedactError::UnsupportedVersion(_)) => {
+                return Err(HttpError::new(400, "unsupported_redact_version"));
+            }
+            Err(RedactError::KeyMissing(_)) => {
+                return Err(HttpError::new(500, "redactor_error"));
+            }
+        };
         if !path_secrets.is_empty() || !is_printable_path(&jsonl_path) {
             return Err(invalid_req("file.jsonl_path"));
         }
@@ -3967,6 +3994,10 @@ mod tests {
             BadLine("surrogate".to_owned())
         );
         assert_eq!(
+            codec.strict_load(r#"{"a":"\u+123"}"#).unwrap_err(),
+            BadLine("invalid-json".to_owned())
+        );
+        assert_eq!(
             codec.strict_load("[1,2]").unwrap_err(),
             BadLine("not-an-object".to_owned())
         );
@@ -4269,6 +4300,180 @@ mod tests {
             body: serde_json::to_vec(&req_body).unwrap(),
         }));
         assert_eq!(resp.status, 503);
+        assert!(es.docs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn canonical_line_and_archive_preserve_non_alphabetical_key_order() {
+        let codec = DefaultSegmentCodec;
+        let line = r#"{"type":"user","uuid":"u-1","message":{"content":"hello"}}"#;
+        let (parsed, _) = codec.strict_load(line).unwrap();
+        assert_eq!(codec.canonical_line(&parsed).unwrap(), line);
+
+        let es = Arc::new(InMemEs::default());
+        let obj_store = Arc::new(MemObjectStore::default());
+        let svc = make_service(
+            false,
+            Some(Arc::clone(&obj_store)),
+            Arc::clone(&es),
+            Arc::new(NoopWriteJournal),
+        );
+        let req_body = json!({
+            "client": {"host": "h1", "redact_version": "r1"},
+            "file": {
+                "session_id": "sid-order",
+                "project_dir": "proj-order",
+                "jsonl_path": "/tmp/sid-order.jsonl",
+                "kind": "main"
+            },
+            "segment": {
+                "generation": 0,
+                "offset": 0,
+                "end_offset": 1,
+                "sha256": sha256_hex(format!("{line}\n").as_bytes()),
+                "lines": [line]
+            }
+        });
+        let ingest_resp = block_on(svc.handle(SessionsRequest {
+            method: "POST".to_owned(),
+            raw_path: "/ingest".to_owned(),
+            query: vec![],
+            headers: vec![("x-proxy-secret".to_owned(), "sec".to_owned())],
+            body: serde_json::to_vec(&req_body).unwrap(),
+        }));
+        assert_eq!(ingest_resp.status, 200);
+        let ing: Json = serde_json::from_slice(&ingest_resp.body).unwrap();
+        let sk = ing["session_key"].as_str().unwrap().to_owned();
+
+        let arch_resp = block_on(svc.handle(SessionsRequest {
+            method: "GET".to_owned(),
+            raw_path: "/archive".to_owned(),
+            query: vec![("session_key".to_owned(), sk)],
+            headers: vec![("x-proxy-secret".to_owned(), "sec".to_owned())],
+            body: vec![],
+        }));
+        assert_eq!(arch_resp.status, 200);
+        assert_eq!(
+            String::from_utf8_lossy(&arch_resp.body),
+            format!("{line}\n")
+        );
+    }
+
+    #[test]
+    fn dropped_slot_waiter_restores_waiters_and_by_caller() {
+        let slots = Arc::new(SegmentSlots::new(1, 2, 1, Duration::from_secs(5)));
+        block_on(async {
+            let held = slots.acquire("c1").await.unwrap();
+            let waiting = slots.acquire("c2");
+            let timed_out = tokio::time::timeout(Duration::from_millis(10), waiting).await;
+            assert!(timed_out.is_err());
+
+            {
+                let s = slots.state.lock().unwrap();
+                assert_eq!(s.waiters, 0);
+                assert!(!s.by_caller.contains_key("c2"));
+                assert_eq!(s.active, 1);
+            }
+            drop(held);
+            let s = slots.state.lock().unwrap();
+            assert_eq!(s.active, 0);
+            assert!(s.by_caller.is_empty());
+        });
+    }
+
+    #[test]
+    fn redactor_error_on_jsonl_path_fails_closed() {
+        struct FailingTextRedactor;
+        impl Redactor for FailingTextRedactor {
+            fn ruleset_version(&self) -> &'static str {
+                "r1"
+            }
+            fn supports(&self, version: &str) -> bool {
+                version == "r1"
+            }
+            fn load_key(&self, _path: &str) -> Result<HmacKey, RedactError> {
+                Ok(HmacKey(vec![1]))
+            }
+            fn redact_text(
+                &self,
+                text: &str,
+                _key: &HmacKey,
+                _version: &str,
+            ) -> Result<(String, KindCounts), RedactError> {
+                Ok((text.to_owned(), BTreeMap::new()))
+            }
+            fn redact_record(
+                &self,
+                record: &Json,
+                _key: &HmacKey,
+                _version: &str,
+            ) -> Result<(Json, KindCounts), RedactError> {
+                Ok((record.clone(), BTreeMap::new()))
+            }
+            fn detect_record(
+                &self,
+                _record: &Json,
+                _version: &str,
+                _check: Option<&mut dyn FnMut() -> Result<(), Aborted>>,
+            ) -> Result<Vec<String>, RedactError> {
+                Ok(Vec::new())
+            }
+            fn detect_text(
+                &self,
+                _text: &str,
+                _version: &str,
+                _max_chars: usize,
+            ) -> Result<Vec<String>, RedactError> {
+                Err(RedactError::Aborted)
+            }
+        }
+
+        let es = Arc::new(InMemEs::default());
+        let mut env = Env::new();
+        env.insert("SESSION_ARCHIVE_BACKEND".to_owned(), "none".to_owned());
+        let svc = DefaultSessionsService::new(
+            Arc::new(StubGate {
+                configured: true,
+                secret: "sec",
+                deny_authz: false,
+                host: Some("h1".to_owned()),
+            }),
+            Arc::new(StubParser),
+            Arc::new(FailingTextRedactor),
+            Arc::new(StubArchiveNames),
+            Arc::new(StubArchiveCodec),
+            Arc::new(StubArchiveConfig {
+                store: None,
+                disabled: true,
+            }),
+            Arc::clone(&es),
+            Arc::new(StubEmbedder),
+            Arc::new(DefaultSessionSearch::default()),
+            Arc::new(NoopWriteJournal),
+            env,
+        );
+        svc.set_ready_for_test(true);
+
+        let line = r#"{"type":"user"}"#;
+        let req_body = json!({
+            "client": {"host": "h1", "redact_version": "r1"},
+            "file": {"session_id": "s1", "project_dir": "p1", "jsonl_path": "/a", "kind": "main"},
+            "segment": {
+                "generation": 0,
+                "offset": 0,
+                "end_offset": 1,
+                "sha256": sha256_hex(format!("{line}\n").as_bytes()),
+                "lines": [line]
+            }
+        });
+        let resp = block_on(svc.handle(SessionsRequest {
+            method: "POST".to_owned(),
+            raw_path: "/ingest".to_owned(),
+            query: vec![],
+            headers: vec![("x-proxy-secret".to_owned(), "sec".to_owned())],
+            body: serde_json::to_vec(&req_body).unwrap(),
+        }));
+        assert_eq!(resp.status, 413);
         assert!(es.docs.lock().unwrap().is_empty());
     }
 }

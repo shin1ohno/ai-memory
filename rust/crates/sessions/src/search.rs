@@ -248,6 +248,30 @@ impl DefaultSessionSearch {
                     .unwrap_or(None)
             }
             Action::Leader(entry) => {
+                struct LeaderGuard<'a> {
+                    cache: &'a Mutex<CacheState>,
+                    q: &'a str,
+                    entry: &'a Arc<InflightEntry>,
+                    completed: bool,
+                }
+                impl Drop for LeaderGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.completed {
+                            let mut state = self.cache.lock().expect("embed cache lock poisoned");
+                            state.inflight.remove(self.q);
+                            drop(state);
+                            *self.entry.result.lock().expect("inflight lock") = Some(None);
+                            self.entry.notify.notify_waiters();
+                        }
+                    }
+                }
+
+                let mut guard = LeaderGuard {
+                    cache: &self.cache,
+                    q,
+                    entry: &entry,
+                    completed: false,
+                };
                 let inputs = [q.to_owned()];
                 let res = tokio::time::timeout(
                     self.embed_timeout,
@@ -281,6 +305,7 @@ impl DefaultSessionSearch {
                 }
                 *entry.result.lock().expect("inflight lock") = Some(vec.clone());
                 entry.notify.notify_waiters();
+                guard.completed = true;
                 vec
             }
         }
@@ -1416,5 +1441,53 @@ mod tests {
         let ok =
             block_on(search.preview(&es, "sk_agy", "hi", &caller, Some("agy-text/1"))).unwrap();
         assert_eq!(ok["snippets"][0]["fragment"], "<em>hi</em>");
+    }
+
+    #[test]
+    fn dropped_leader_future_cleans_up_inflight() {
+        let es = MockEs {
+            handler: Box::new(|req| {
+                if req.path.ends_with("/_search") {
+                    return Ok(EsResponse {
+                        status: 200,
+                        body: json!({"hits": {"hits": []}}),
+                    });
+                }
+                Ok(EsResponse {
+                    status: 200,
+                    body: json!({"docs": []}),
+                })
+            }),
+        };
+        let search = DefaultSessionSearch::default();
+        let caller = test_caller();
+        let slow_embedder = MockEmbedder {
+            calls: AtomicUsize::new(0),
+            delay: Duration::from_secs(5),
+            fail: false,
+        };
+
+        block_on(async {
+            let body = json!({"q": "drop-me", "mode": "hybrid"});
+            let fut = search.search(&es, &slow_embedder, &body, &caller);
+            let timed_out = tokio::time::timeout(Duration::from_millis(10), fut).await;
+            assert!(timed_out.is_err());
+            assert!(search.cache.lock().unwrap().inflight.is_empty());
+        });
+
+        let fast_embedder = MockEmbedder {
+            calls: AtomicUsize::new(0),
+            delay: Duration::ZERO,
+            fail: false,
+        };
+        let res = block_on(search.search(
+            &es,
+            &fast_embedder,
+            &json!({"q": "drop-me", "mode": "hybrid"}),
+            &caller,
+        ))
+        .unwrap();
+        assert_eq!(fast_embedder.calls.load(Ordering::SeqCst), 1);
+        assert!(res.get("degraded").is_none());
     }
 }
