@@ -6,8 +6,8 @@ Description=ai-memory noop: proves the compiled-binary distribution path on this
 
 [Service]
 Type=simple
-User=nobody
-Group=nogroup
+User=ai-memory-noop
+Group=ai-memory-noop
 # setup's lxc-es-memory cookbook stages the release assets under
 # /opt/es-memory/bin/<source_sha>/ and points bin/current at the pinned one, then
 # restarts this unit whenever /proc/<MainPID>/exe is not the file under current.
