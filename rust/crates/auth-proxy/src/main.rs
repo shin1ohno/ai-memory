@@ -65,8 +65,30 @@ impl tracing::field::Visit for FieldCollector<'_> {
     }
 }
 
+/// Handle `--version` before loading config or binding a listener (`release.yml`, `ai-memory-bin.sh`).
+pub(crate) fn handle_cli_args<I, S, W>(args: I, out: &mut W) -> Option<ExitCode>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    W: std::io::Write,
+{
+    if args.into_iter().skip(1).any(|a| a.as_ref() == "--version") {
+        let _ = writeln!(
+            out,
+            "{} {}",
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION")
+        );
+        return Some(ExitCode::SUCCESS);
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Some(code) = handle_cli_args(std::env::args(), &mut std::io::stdout()) {
+        return code;
+    }
     let _ = tracing::subscriber::set_global_default(StderrSubscriber);
 
     let config = match Config::from_env() {
