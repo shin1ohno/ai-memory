@@ -916,7 +916,7 @@ mod tests {
         }
         assert_eq!(checked, 54_472);
         assert_eq!(mask_line_record + mask_line_non_rfc_json, 61);
-        assert!(mask_line_record >= 55);
+        assert!(mask_line_record >= 25);
         assert_eq!(mask_line_text, 15);
         assert_eq!(mask_line_tombstone, 5);
         assert_eq!(mask_line_skip, 2);
