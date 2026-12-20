@@ -455,7 +455,7 @@ fn config_resource_urls_and_sessions_path() {
 
     assert!(is_clean_sessions_path("/sessions/v1/ingest?x=1"));
     assert!(!is_clean_sessions_path("/sessions/v1/%69ngest"));
-    assert!(!is_clean_sessions_path("/sessions/v1\\ingest"));
+    assert!(!is_clean_sessions_path("/sessions/v1/..\\..\\mcp"));
     assert!(!is_clean_sessions_path("/sessions/v1/./ingest"));
     assert!(!is_clean_sessions_path("/sessions/v1/../mcp"));
     assert!(!is_clean_sessions_path("/mcp"));
@@ -788,6 +788,7 @@ async fn c_http_5_and_6_body_limits_and_content_encoding() {
 
     for escape_path in [
         "/sessions/v1/%69ngest",
+        "/sessions/v1/..\\..\\mcp",
         "/sessions/v1/./ingest",
         "/sessions/v1/../v1/ingest",
     ] {
@@ -935,12 +936,17 @@ async fn c_http_7_8_9_headers_sse_routing_and_redirects() {
     assert_eq!(resp_json(r).await["tag"], "sessions");
     assert_eq!(sess_state.taken.lock().unwrap().len(), 1);
 
-    // Escaped / dot-segment /sessions/v1/ path does NOT route to sessions upstream
-    let raw_escape = format!(
-        "GET /sessions/v1/../mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
-    );
-    let resp_escape = send_raw_http(addr, &raw_escape).await;
-    assert!(resp_escape.contains(r#""tag":"main""#));
+    // Escaped / dot-segment / backslash /sessions/v1/ path does NOT route to sessions upstream
+    for bad_sess_path in ["/sessions/v1/../mcp", "/sessions/v1/..\\..\\mcp"] {
+        let raw_escape = format!(
+            "GET {bad_sess_path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+        );
+        let resp_escape = send_raw_http(addr, &raw_escape).await;
+        assert!(
+            resp_escape.contains(r#""tag":"main""#),
+            "unexpected route for {bad_sess_path}: {resp_escape}"
+        );
+    }
 
     // Empty `?` dropped on forwarding
     let raw_q = format!(
@@ -1006,7 +1012,9 @@ async fn c_http_7_8_9_headers_sse_routing_and_redirects() {
 #[tokio::test]
 async fn c_http_10_no_query_strings_in_logs() {
     #[derive(Clone, Default)]
-    struct LogCapture(Arc<Mutex<Vec<String>>>);
+    struct GlobalTestSubscriber {
+        capture: Arc<Mutex<Option<Arc<Mutex<Vec<String>>>>>>,
+    }
 
     struct MsgVisitor<'a>(&'a mut Vec<String>);
     impl tracing::field::Visit for MsgVisitor<'_> {
@@ -1015,7 +1023,7 @@ async fn c_http_10_no_query_strings_in_logs() {
         }
     }
 
-    impl tracing::Subscriber for LogCapture {
+    impl tracing::Subscriber for GlobalTestSubscriber {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
             true
         }
@@ -1027,11 +1035,28 @@ async fn c_http_10_no_query_strings_in_logs() {
         fn event(&self, event: &tracing::Event<'_>) {
             let mut fields = Vec::new();
             event.record(&mut MsgVisitor(&mut fields));
-            self.0.lock().unwrap().push(fields.join(" "));
+            if let Some(ref buf) = *self.capture.lock().unwrap() {
+                buf.lock().unwrap().push(fields.join(" "));
+            }
         }
         fn enter(&self, _: &tracing::span::Id) {}
         fn exit(&self, _: &tracing::span::Id) {}
     }
+
+    struct CaptureGuard(&'static GlobalTestSubscriber);
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            *self.0.capture.lock().unwrap() = None;
+        }
+    }
+
+    static GLOBAL_SUB: std::sync::OnceLock<GlobalTestSubscriber> = std::sync::OnceLock::new();
+    let sub = GLOBAL_SUB.get_or_init(|| {
+        let s = GlobalTestSubscriber::default();
+        let _ = tracing::subscriber::set_global_default(s.clone());
+        s
+    });
+    tracing::callsite::rebuild_interest_cache();
 
     let key = TestRsaKey::generate(Some("k1"));
     let (jwks_url, _) = spawn_fake_jwks(vec![key.jwk(true)]).await;
@@ -1049,8 +1074,9 @@ async fn c_http_10_no_query_strings_in_logs() {
     let state = AppState::new(cfg, verifier).unwrap();
     let app = build_router(state);
 
-    let capture = LogCapture::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let capture = Arc::new(Mutex::new(Vec::new()));
+    *sub.capture.lock().unwrap() = Some(capture.clone());
+    let _guard = CaptureGuard(sub);
     let sentinel = "SENTINEL-query-secret-98765";
     let tok = key.sign(&base_claims(TEST_OPERATOR, "claude-connector", None), None);
 
@@ -1070,7 +1096,7 @@ async fn c_http_10_no_query_strings_in_logs() {
     let resp2 = app.oneshot(req2).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::UNAUTHORIZED);
 
-    let joined = capture.0.lock().unwrap().join("\n");
+    let joined = capture.lock().unwrap().join("\n");
     assert!(
         !joined.contains(sentinel),
         "query sentinel leaked to logs: {joined}"
@@ -1250,14 +1276,16 @@ async fn c_jwt_1_2_3_5_6_verification_rotation_and_single_flight() {
     assert_eq!(fail_state.fetches.load(Ordering::SeqCst), 1);
     tokio::time::sleep(Duration::from_millis(20)).await;
     *fail_state.mode.lock().unwrap() = JwksMode::Status(StatusCode::INTERNAL_SERVER_ERROR);
-    // Stale-while-revalidate spawns background fetch; wait until the 2nd fetch completes.
+    // Stale-while-revalidate spawns background fetch; wait until the 2nd fetch completes AND 500 is applied.
     assert!(fail_verifier.verify(&tok_k1).await.is_some());
     let deadline = Instant::now() + Duration::from_secs(2);
     while fail_state.fetches.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(fail_state.fetches.load(Ordering::SeqCst), 2);
     assert!(fail_verifier.verify(&tok_k1).await.is_some());
+    assert_eq!(fail_state.fetches.load(Ordering::SeqCst), 2);
 
     // Authoritative empty JWKS replaces keys on a verifier that previously had keys.
     let (jwks_empty_url, empty_state) = spawn_fake_jwks(vec![k1.jwk(true)]).await;

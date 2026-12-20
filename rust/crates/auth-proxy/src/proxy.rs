@@ -136,7 +136,7 @@ async fn handle(State(state): State<AppState>, req: Request<Body>) -> Response {
         );
     };
 
-    tracing::info!(method = %method, path = %path, sub = %claims.sub, "Authenticated");
+    tracing::info!(method = %method, path = %path, sub = ?claims.sub, "Authenticated");
 
     // C-JWT-4: Grant classification & audience/subject matrix.
     if !state.config.memory_audiences.is_empty() {
@@ -149,7 +149,7 @@ async fn handle(State(state): State<AppState>, req: Request<Body>) -> Response {
                 let client_ok = state.config.allowed_client_ids.contains(&claims.client_id);
                 if !aud_ok || !client_ok {
                     tracing::warn!(
-                        client_id = %claims.client_id,
+                        client_id = ?claims.client_id,
                         method = %method,
                         path = %path,
                         "forbidden_audience"
@@ -165,7 +165,7 @@ async fn handle(State(state): State<AppState>, req: Request<Body>) -> Response {
             Grant::AuthorizationCode => {
                 if !state.config.allowed_subs.contains(&claims.sub) {
                     tracing::warn!(
-                        sub = %claims.sub,
+                        sub = ?claims.sub,
                         method = %method,
                         path = %path,
                         "forbidden_subject"
