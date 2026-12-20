@@ -1,0 +1,34 @@
+[Unit]
+Description=memory-mcp v2 OIDC-JWT auth proxy (Rust candidate :18767, memory-v2 namespace)
+After=memory-mcp-v2.service network-online.target
+Wants=memory-mcp-v2.service network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/es-memory
+Environment=OIDC_ISSUER=https://mcp.ohno.be
+Environment=OIDC_JWKS_URL=https://mcp.ohno.be/.well-known/jwks.json
+# Candidate Rust proxy on :18767 routes both MCP and /sessions/v1/* to the
+# production Python upstream on :8010 until W5 switches sessions to :18010.
+Environment=UPSTREAM_URL=http://127.0.0.1:8010/memory
+Environment=UPSTREAM_SESSIONS_URL=http://127.0.0.1:8010/memory
+Environment=PORT=18767
+Environment=PATH_PREFIX=/memory
+Environment=RESOURCE_ID=https://mcp.ohno.be/memory/mcp
+Environment=MEMORY_AUDIENCES=https://mcp.ohno.be/memory/mcp,https://mcp.ohno.be/memory,memory
+Environment=ALLOWED_SUBS=shin1ohno@gmail.com
+Environment=ALLOWED_CLIENT_IDS=memory-keeper,monitoring-prober,memory-mirror,session-search-pro-dev,session-search-mini,session-search-neo
+# Optional EnvironmentFiles: allow SSM-managed subs and shared proxy secret when present.
+EnvironmentFile=-/opt/es-memory/proxy-allowed-subs.env
+EnvironmentFile=-/opt/es-memory/proxy-secret.env
+ExecStart=/opt/es-memory/bin/current/ai-memory-auth-proxy
+Restart=on-failure
+RestartSec=5
+MemoryMax=256M
+LimitNOFILE=65536
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target
