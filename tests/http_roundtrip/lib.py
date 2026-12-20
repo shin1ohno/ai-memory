@@ -54,7 +54,10 @@ def request(method, url, *, headers=None, body=None, raw_path=None, chunked=Fals
     """One request on a fresh connection. raw_path is sent byte for byte, so a
     case can put %2F, dot segments or an empty query on the wire."""
     parts = urlsplit(url)
-    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    if parts.scheme == "https":
+        conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
     path = raw_path if raw_path is not None else (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     if isinstance(body, (dict, list)):
         body = json.dumps(body).encode("utf-8")
@@ -261,10 +264,10 @@ def es_trace(requests, norm=None):
 CASES = []
 
 
-def case(contract_id, title, env):
+def case(contract_id, title, env, *, default=True, suite=None):
     def deco(fn):
         CASES.append({"id": contract_id, "title": title, "env": env, "fn": fn,
-                      "name": fn.__name__})
+                      "name": fn.__name__, "default": default, "suite": suite})
         return fn
     return deco
 

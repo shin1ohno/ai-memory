@@ -49,17 +49,28 @@ from common import (ALLOWED_CLIENT_IDS, CLIENT_POLICY, ISSUER, MIRROR_SECRET, OP
 
 
 class Runner:
-    def __init__(self, profile: dict, log_dir: str):
+    def __init__(self, profile: dict, log_dir: str, proxy_url: str = "", skip_fakes: bool = False):
         self.profile = profile
         self.log_dir = log_dir
-        t0 = time.monotonic()
-        self.keys = [RsaKey("k1"), RsaKey("k2"), RsaKey(None)]
-        self.keygen_s = time.monotonic() - t0
-        self.es = FakeES()
-        self.voyage = FakeVoyage()
-        self.jwks = FakeJWKS([self.keys[0]])
-        self.upstream = FakeUpstream()
-        self.hydra = FakeHydra(self.keys[0], ISSUER, {"memory-mirror": MIRROR_SECRET})
+        self.proxy_url = proxy_url.rstrip("/")
+        self.skip_fakes = skip_fakes
+        if skip_fakes:
+            self.keys = []
+            self.keygen_s = 0.0
+            self.es = None
+            self.voyage = None
+            self.jwks = None
+            self.upstream = None
+            self.hydra = None
+        else:
+            t0 = time.monotonic()
+            self.keys = [RsaKey("k1"), RsaKey("k2"), RsaKey(None)]
+            self.keygen_s = time.monotonic() - t0
+            self.es = FakeES()
+            self.voyage = FakeVoyage()
+            self.jwks = FakeJWKS([self.keys[0]])
+            self.upstream = FakeUpstream()
+            self.hydra = FakeHydra(self.keys[0], ISSUER, {"memory-mirror": MIRROR_SECRET})
         self.procs: dict[str, lib.Proc] = {}
         self.urls: dict[str, str] = {}
         self._archive = None
@@ -148,6 +159,10 @@ class Runner:
         return self._start(key, "mcp", env, wait=wait)
 
     def proxy(self, key="proxy", upstream=None, **over):
+        if self.proxy_url:
+            if key == "proxy" and upstream is None and not over:
+                return self.proxy_url
+            raise RuntimeError(f"cannot reconfigure external --proxy-url for custom proxy instance {key!r}")
         return self._start(key, "proxy", self.proxy_env(upstream or self.upstream.url + "/memory", **over))
 
     def stop(self, key):
@@ -163,9 +178,24 @@ class Runner:
         for key in list(self.procs):
             self.stop(key)
         for f in (self.es, self.voyage, self.jwks, self.upstream, self.hydra):
-            f.close()
+            if f is not None:
+                f.close()
         if self._archive is not None:
             self._archive.close()
+
+
+SUITE_MAP = {
+    "http": ("C-HTTP",),
+    "jwt": ("C-JWT",),
+    "mcp": ("C-MCP",),
+    "es": ("C-ES",),
+    "ses": ("C-SES",),
+    "hook": ("C-HOOK",),
+    "ops": ("C-OPS",),
+    "maint": ("C-MAINT",),
+    "emb": ("C-EMB",),
+    "live-token": ("LIVE-TOKEN",),
+}
 
 
 def load_cases():
@@ -174,6 +204,7 @@ def load_cases():
     import cases_hook  # noqa: F401
     import cases_http  # noqa: F401
     import cases_jwt  # noqa: F401
+    import cases_live_token  # noqa: F401
     import cases_mcp  # noqa: F401
     import cases_ops  # noqa: F401
     import cases_ses  # noqa: F401
@@ -182,9 +213,29 @@ def load_cases():
     return lib.CASES
 
 
+def filter_cases(cases, *, only: str = "", suite: str = ""):
+    if suite:
+        suites = [s.strip() for s in suite.split(",") if s.strip()]
+        unknown = [s for s in suites if s not in SUITE_MAP]
+        if unknown:
+            raise ValueError(f"unknown suite(s): {', '.join(unknown)} (valid: {', '.join(sorted(SUITE_MAP))})")
+        prefixes = [p for s in suites for p in SUITE_MAP[s]]
+        cases = [c for c in cases if c.get("suite") in suites
+                 or any(c["id"] == p or c["id"].startswith(p + "-") for p in prefixes)]
+    elif not only:
+        cases = [c for c in cases if c.get("default", True)]
+    if only:
+        prefixes = [p.strip() for p in only.split(",") if p.strip()]
+        cases = [c for c in cases if any(c["id"] == p or c["id"].startswith(p + "-") or c["id"].startswith(p)
+                                         for p in prefixes)]
+    return cases
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--profile", default=os.path.join(HERE, "profiles", "python.json"))
+    ap.add_argument("--proxy-url", default="", help="Target an already-running proxy URL instead of launching one")
+    ap.add_argument("--suite", default="", help="Comma-separated suite names (e.g. http,jwt or live-token)")
     ap.add_argument("--only", default="")
     ap.add_argument("--capture", action="store_true")
     ap.add_argument("--list", action="store_true")
@@ -192,23 +243,28 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     cases = load_cases()
-    if args.only:
-        prefixes = [p.strip() for p in args.only.split(",") if p.strip()]
-        cases = [c for c in cases if any(c["id"] == p or c["id"].startswith(p + "-") or c["id"].startswith(p)
-                                         for p in prefixes)]
+    try:
+        cases = filter_cases(cases, only=args.only, suite=args.suite)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.list:
         for c in cases:
             print(f"{c['id']:<11} {c['name']:<44} {c['title']}")
         return 0
 
-    with open(args.profile, encoding="utf-8") as fh:
-        profile = json.load(fh)
+    skip_fakes = bool(args.proxy_url) and all(c.get("suite") == "live-token" for c in cases)
+    if args.proxy_url and skip_fakes:
+        profile = {"name": "external-proxy"}
+    else:
+        with open(args.profile, encoding="utf-8") as fh:
+            profile = json.load(fh)
     log_dir = tempfile.mkdtemp(prefix="http-roundtrip-")
     rev = subprocess.run(["git", "-C", lib.REPO, "rev-parse", "--short", "HEAD"],
                          capture_output=True, text=True).stdout.strip() or "unknown"
-    print(f"http_roundtrip: profile={os.path.basename(args.profile)} impl={profile.get('name')} "
+    profile_label = "external" if (args.proxy_url and skip_fakes) else os.path.basename(args.profile)
+    print(f"http_roundtrip: profile={profile_label} impl={profile.get('name')} "
           f"repo={rev} capture={args.capture} cases={len(cases)} logs={log_dir}")
-    runner = Runner(profile, log_dir)
+    runner = Runner(profile, log_dir, proxy_url=args.proxy_url, skip_fakes=skip_fakes)
     passed = failed = 0
     per_id: dict[str, list[int]] = {}
     try:
