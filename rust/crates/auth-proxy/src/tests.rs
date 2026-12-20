@@ -455,9 +455,33 @@ fn config_resource_urls_and_sessions_path() {
 
     assert!(is_clean_sessions_path("/sessions/v1/ingest?x=1"));
     assert!(!is_clean_sessions_path("/sessions/v1/%69ngest"));
+    assert!(!is_clean_sessions_path("/sessions/v1\\ingest"));
     assert!(!is_clean_sessions_path("/sessions/v1/./ingest"));
     assert!(!is_clean_sessions_path("/sessions/v1/../mcp"));
     assert!(!is_clean_sessions_path("/mcp"));
+
+    // D6: non-UTF-8 env value is an error, never the default.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![0xff, 0xfe]);
+        assert!(
+            crate::config::decode_env_var(Err(std::env::VarError::NotUnicode(bad)), "PORT", "8766")
+                .is_err()
+        );
+    }
+
+    // D7: invalid X-Proxy-Secret fails at startup (AppState::new).
+    let mut bad_cfg = test_config(
+        "http://127.0.0.1:1/jwks".to_owned(),
+        "http://127.0.0.1:1/up".to_owned(),
+        None,
+    );
+    bad_cfg.proxy_shared_secret = "bad\nsecret".to_owned();
+    let jwks = JwksCache::new(bad_cfg.oidc_jwks_url.clone()).unwrap();
+    let verifier = TokenVerifier::new(jwks, bad_cfg.oidc_issuer.clone());
+    assert!(AppState::new(bad_cfg, verifier).is_err());
 }
 
 #[tokio::test]
@@ -1051,9 +1075,14 @@ async fn c_http_10_no_query_strings_in_logs() {
         !joined.contains(sentinel),
         "query sentinel leaked to logs: {joined}"
     );
+    assert!(!joined.contains(&tok), "bearer token leaked to logs");
     assert!(
         joined.contains("/sessions/v1/preview"),
         "path missing from logs: {joined}"
+    );
+    assert!(
+        joined.contains(TEST_OPERATOR),
+        "authenticated sub missing from logs: {joined}"
     );
 }
 
@@ -1063,11 +1092,13 @@ async fn c_jwt_1_2_3_5_6_verification_rotation_and_single_flight() {
     let k2 = TestRsaKey::generate(Some("k2"));
     let k3 = TestRsaKey::generate(None);
 
-    // C-JWT-2: JwkSet parsing rules (skip non-RSA, non-string kid, repeated kid keeps earlier position)
+    // D8 + C-JWT-2: JwkSet parsing rules (skip non-RSA, non-string kid, invalid n/e, repeated kid keeps earlier position)
     let doc = json!({
         "keys": [
             {"kty": "EC", "kid": "ec1"},
             {"kty": "RSA", "kid": 123, "n": k1.n_b64, "e": "AQAB"},
+            {"kty": "RSA", "kid": "tiny", "n": "AQAB", "e": "AQAB"},
+            {"kty": "RSA", "kid": "badb64", "n": "not!b64", "e": "AQAB"},
             k1.jwk(true),
             k3.jwk(false),
             k2.jwk(true),
@@ -1075,7 +1106,7 @@ async fn c_jwt_1_2_3_5_6_verification_rotation_and_single_flight() {
         ]
     });
     let (jwk_set, skipped) = JwkSet::from_json_value(&doc).unwrap();
-    assert_eq!(skipped, 2);
+    assert_eq!(skipped, 4);
     assert_eq!(jwk_set.len(), 3); // k1, default (replaced by k2), k2
 
     // C-JWT-5: 50 concurrent requests -> 1 JWKS fetch; failed fetch keeps keys; redirect not followed
@@ -1125,7 +1156,16 @@ async fn c_jwt_1_2_3_5_6_verification_rotation_and_single_flight() {
             .is_none()
     );
 
-    // C-JWT-1 & C-JWT-6: HS256, wrong issuer, missing exp, non-numeric exp, expired, future nbf/iat
+    // C-JWT-1 & C-JWT-6: alg=none, HS256, wrong issuer, missing exp, non-numeric exp, expired, future nbf/iat
+    let none_hdr = b64url(br#"{"alg":"none","typ":"JWT"}"#);
+    let none_claims = b64url(
+        serde_json::to_vec(&base_claims(TEST_OPERATOR, "claude-connector", None))
+            .unwrap()
+            .as_slice(),
+    );
+    let none_tok = format!("{none_hdr}.{none_claims}.");
+    assert!(verifier.verify(&none_tok).await.is_none());
+
     let hs_tok = encode(
         &Header::new(Algorithm::HS256),
         &base_claims(TEST_OPERATOR, "claude-connector", None),
@@ -1194,11 +1234,12 @@ async fn c_jwt_1_2_3_5_6_verification_rotation_and_single_flight() {
     assert!(redir_verifier.verify(&tok_k1).await.is_none());
     assert_eq!(redir_state.redirect_hits.load(Ordering::SeqCst), 0);
 
-    // C-JWT-5: Failed JWKS fetch (500) keeps existing keys past TTL; empty valid JWKS replaces keys
+    // C-JWT-5: Failed JWKS fetch (500) keeps existing keys past TTL; assert second fetch happened
     let (jwks_fail_url, fail_state) = spawn_fake_jwks(vec![k1.jwk(true)]).await;
     let short_cache = JwksCache::with_client(
         jwks_fail_url,
         reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
@@ -1206,19 +1247,41 @@ async fn c_jwt_1_2_3_5_6_verification_rotation_and_single_flight() {
     );
     let fail_verifier = TokenVerifier::new(short_cache, TEST_ISSUER.to_owned());
     assert!(fail_verifier.verify(&tok_k1).await.is_some());
+    assert_eq!(fail_state.fetches.load(Ordering::SeqCst), 1);
     tokio::time::sleep(Duration::from_millis(20)).await;
     *fail_state.mode.lock().unwrap() = JwksMode::Status(StatusCode::INTERNAL_SERVER_ERROR);
-    // Stale-while-revalidate spawns background fetch; give it a moment to fail and keep k1.
+    // Stale-while-revalidate spawns background fetch; wait until the 2nd fetch completes.
     assert!(fail_verifier.verify(&tok_k1).await.is_some());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fail_state.fetches.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fail_state.fetches.load(Ordering::SeqCst), 2);
     assert!(fail_verifier.verify(&tok_k1).await.is_some());
 
-    // Authoritative empty JWKS replaces keys and rejects tokens.
-    let (jwks_empty_url, _) = spawn_fake_jwks(vec![]).await;
-    let empty_verifier = TokenVerifier::new(
-        JwksCache::new(jwks_empty_url).unwrap(),
-        TEST_ISSUER.to_owned(),
+    // Authoritative empty JWKS replaces keys on a verifier that previously had keys.
+    let (jwks_empty_url, empty_state) = spawn_fake_jwks(vec![k1.jwk(true)]).await;
+    let empty_cache = JwksCache::with_client(
+        jwks_empty_url,
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        Duration::from_millis(10),
     );
+    let empty_verifier = TokenVerifier::new(empty_cache, TEST_ISSUER.to_owned());
+    assert!(empty_verifier.verify(&tok_k1).await.is_some());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    *empty_state.keys.lock().unwrap() = vec![];
+    // Trigger stale-while-revalidate background fetch, wait for it, then verify replacement.
+    let _ = empty_verifier.verify(&tok_k1).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while empty_state.fetches.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(empty_state.fetches.load(Ordering::SeqCst), 2);
     assert!(empty_verifier.verify(&tok_k1).await.is_none());
 }
 

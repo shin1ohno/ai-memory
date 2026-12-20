@@ -7,19 +7,68 @@ mod proxy;
 #[cfg(test)]
 mod tests;
 
+use std::fmt;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use tokio::net::TcpListener;
 use tokio::signal;
+use tracing::{Event, Level, Metadata, Subscriber};
 
 use crate::config::Config;
 use crate::jwks::JwksCache;
 use crate::jwt::TokenVerifier;
 use crate::proxy::{AppState, build_router};
 
+struct StderrSubscriber;
+
+impl Subscriber for StderrSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= Level::INFO
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        let mut fields = Vec::new();
+        event.record(&mut FieldCollector(&mut fields));
+        let line = format!(
+            "{} {} {}",
+            event.metadata().level(),
+            event.metadata().target(),
+            fields.join(" ")
+        );
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "{line}");
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+struct FieldCollector<'a>(&'a mut Vec<String>);
+
+impl tracing::field::Visit for FieldCollector<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        self.0.push(format!("{}={value:?}", field.name()));
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let _ = tracing::subscriber::set_global_default(StderrSubscriber);
+
     let config = match Config::from_env() {
         Ok(c) => c,
         Err(err) => {

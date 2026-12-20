@@ -71,6 +71,10 @@ impl JwkSet {
                 skipped += 1;
                 continue;
             };
+            if !valid_rsa_components(n, e) {
+                skipped += 1;
+                continue;
+            }
             let Ok(key) = DecodingKey::from_rsa_components(n, e) else {
                 skipped += 1;
                 continue;
@@ -122,6 +126,7 @@ pub struct JwksCache {
 impl JwksCache {
     pub fn new(jwks_url: String) -> Result<Self, reqwest::Error> {
         let client = Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(JWKS_FETCH_TIMEOUT_SECS))
             .build()?;
@@ -262,4 +267,50 @@ impl JwksCache {
         let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_json")?;
         JwkSet::from_json_value(&doc)
     }
+}
+
+fn valid_rsa_components(n_b64: &str, e_b64: &str) -> bool {
+    let Some(n) = decode_b64url(n_b64) else {
+        return false;
+    };
+    let Some(e) = decode_b64url(e_b64) else {
+        return false;
+    };
+    // RSA modulus must be at least 1024 bits (128 bytes) and odd, with non-zero MSB.
+    if n.len() < 128 || n[0] == 0 || (n[n.len() - 1] & 1) == 0 {
+        return false;
+    }
+    // RSA public exponent must be >= 3 and odd, with non-zero MSB.
+    if e.is_empty() || e[0] == 0 || (e[e.len() - 1] & 1) == 0 || (e.len() == 1 && e[0] < 3) {
+        return false;
+    }
+    true
+}
+
+fn decode_b64url(input: &str) -> Option<Vec<u8>> {
+    let s = input.trim_end_matches('=');
+    if s.is_empty() || s.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((s.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }

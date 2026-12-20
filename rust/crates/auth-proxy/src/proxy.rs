@@ -9,14 +9,15 @@ use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use contracts::http::{
-    CORS_HEADERS, FORWARDING, HEALTH_PATH, HOP_BY_HOP, JSONRPC_FORBIDDEN, JSONRPC_UNAUTHORIZED,
-    JSONRPC_UPSTREAM_ERROR, PROTECTED_RESOURCE_CACHE_CONTROL, PROTECTED_RESOURCE_PATH,
-    ProtectedResourceMetadata, WELL_KNOWN_PREFIX, body_limit, content_encoding_allowed,
-    forwarded_proto,
+    BODY_LIMIT_DEFAULT, CORS_HEADERS, FORWARDING, HEALTH_PATH, HOP_BY_HOP, JSONRPC_FORBIDDEN,
+    JSONRPC_UNAUTHORIZED, JSONRPC_UPSTREAM_ERROR, PROTECTED_RESOURCE_CACHE_CONTROL,
+    PROTECTED_RESOURCE_PATH, ProtectedResourceMetadata, WELL_KNOWN_PREFIX, body_limit,
+    content_encoding_allowed, forwarded_proto,
 };
 use contracts::identity::{
     Grant, HEADER_CLIENT_ID, HEADER_GRANT, HEADER_PROXY_SECRET, HEADER_SUB, HEADER_VERIFIED_PREFIX,
 };
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use reqwest::Client;
 use serde_json::json;
@@ -36,11 +37,18 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config, verifier: TokenVerifier) -> Result<Self, reqwest::Error> {
+    pub fn new(config: Config, verifier: TokenVerifier) -> Result<Self, String> {
+        if !config.proxy_shared_secret.is_empty()
+            && reqwest::header::HeaderValue::from_str(&config.proxy_shared_secret).is_err()
+        {
+            return Err("PROXY_SHARED_SECRET is not a valid HTTP header value".to_owned());
+        }
         let upstream_client = Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(UPSTREAM_CONNECT_TIMEOUT_SECS))
-            .build()?;
+            .build()
+            .map_err(|e| format!("failed to build upstream HTTP client: {e}"))?;
         Ok(Self {
             config: Arc::new(config),
             verifier: Arc::new(verifier),
@@ -128,6 +136,8 @@ async fn handle(State(state): State<AppState>, req: Request<Body>) -> Response {
         );
     };
 
+    tracing::info!(method = %method, path = %path, sub = %claims.sub, "Authenticated");
+
     // C-JWT-4: Grant classification & audience/subject matrix.
     if !state.config.memory_audiences.is_empty() {
         match claims.grant {
@@ -209,8 +219,13 @@ async fn handle(State(state): State<AppState>, req: Request<Body>) -> Response {
         None => "/",
     };
 
-    // C-HTTP-5: Bounded body read.
-    let limit = body_limit(path_qs);
+    // C-HTTP-5: Bounded body read (reject backslash paths from 8 MiB sessions limit per D3).
+    let raw_no_query = path_qs.split('?').next().unwrap_or("");
+    let limit = if raw_no_query.contains('\\') {
+        BODY_LIMIT_DEFAULT
+    } else {
+        body_limit(path_qs)
+    };
     if let Some(cl_val) = parts.headers.get(header::CONTENT_LENGTH)
         && let Ok(cl_str) = cl_val.to_str()
         && let Ok(cl) = cl_str.trim().parse::<usize>()
@@ -392,7 +407,19 @@ async fn handle(State(state): State<AppState>, req: Request<Body>) -> Response {
 
     // C-HTTP-8: Stream SSE chunk by chunk; dropping Body closes upstream.
     if content_type.contains("text/event-stream") {
-        let stream = upstream_resp.bytes_stream();
+        let log_method = method.clone();
+        let log_path = path.clone();
+        let stream = upstream_resp.bytes_stream().map(move |item| {
+            if let Err(ref err) = item {
+                tracing::warn!(
+                    method = %log_method,
+                    path = %log_path,
+                    is_timeout = err.is_timeout(),
+                    "SSE stream broken"
+                );
+            }
+            item
+        });
         let mut resp = Response::new(Body::from_stream(stream));
         *resp.status_mut() = upstream_status;
         *resp.headers_mut() = resp_headers;
