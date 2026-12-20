@@ -1,0 +1,13 @@
+[package]
+name = "ai-memory-noop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Distribution canary: a binary that does nothing, to prove the release path"
+
+[[bin]]
+name = "ai-memory-noop"
+path = "src/main.rs"
+
+[dependencies]

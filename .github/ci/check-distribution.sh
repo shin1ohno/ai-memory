@@ -113,4 +113,58 @@ for unit in memory-mcp memory-keeper; do
     fi
   fi
 done
+
+# 5. Compiled binaries (Rust migration W2). rust/MANIFEST lists the binaries that
+#    .github/workflows/release.yml builds and publishes and that setup pins in
+#    ai-memory-bin.pin. Before the first binary crate there is no rust/MANIFEST and
+#    nothing to check. With one:
+#    a. every entry is a distinct ai-memory-[a-z-]+ name;
+#    b. exactly one unit in systemd/ runs /opt/es-memory/bin/current/<name>, and no
+#       unit runs a binary under bin/current that rust/MANIFEST does not list
+#       (setup's cookbook places units from here and restarts them on a new pin);
+#    c. the Rust workspace defines a [[bin]] target with that name (cargo metadata),
+#       so release.yml's `--bin <name>` resolves.
+if [[ -f "$BASE/rust/MANIFEST" ]]; then
+  echo "== rust"
+  bins=$(sed 's/\r$//; s/^[[:space:]]*//; s/[[:space:]]*$//' "$BASE/rust/MANIFEST" | grep -vE '^(#|$)' || true)
+  if [[ -z "$bins" ]]; then
+    echo "FAIL  rust/MANIFEST lists no binary"; fail=1
+  fi
+  dup=$(printf '%s\n' $bins | sort | uniq -d)
+  [[ -z "$dup" ]] || { echo "FAIL  rust/MANIFEST lists a name twice: $dup"; fail=1; }
+  for n in $bins; do
+    [[ "$n" =~ ^ai-memory-[a-z-]+$ ]] || { echo "FAIL  rust/MANIFEST entry $n is not ai-memory-[a-z-]+"; fail=1; continue; }
+    units=$(grep -lE "^ExecStart=/opt/es-memory/bin/current/$n( |\$)" "$BASE"/systemd/*.service 2>/dev/null | sed 's#.*/##' || true)
+    if [[ $(printf '%s' "$units" | grep -c .) -ne 1 ]]; then
+      echo "FAIL  rust: $n must be run by exactly one systemd/*.service (found: ${units:-none})"; fail=1
+    else
+      echo "PASS  rust: $n runs as $units"
+    fi
+  done
+  while IFS= read -r line; do
+    used=${line#*ExecStart=/opt/es-memory/bin/current/}; used=${used%% *}
+    printf '%s\n' $bins | grep -qxF "$used" \
+      || { echo "FAIL  rust: ${line%%:*} runs bin/current/$used, which rust/MANIFEST does not list"; fail=1; }
+  done < <(cd "$BASE" && grep -HE '^ExecStart=/opt/es-memory/bin/current/' systemd/*.service 2>/dev/null || true)
+  if command -v cargo >/dev/null 2>&1; then
+    if cargo metadata --manifest-path "$BASE/rust/Cargo.toml" --format-version 1 --no-deps --locked > "$T/cargo-metadata.json" 2> "$T/cargo-metadata.err"; then
+      targets=$(python3 -c 'import json, sys
+for p in json.load(open(sys.argv[1]))["packages"]:
+    for t in p["targets"]:
+        if "bin" in t["kind"]:
+            print(t["name"])' "$T/cargo-metadata.json")
+      for n in $bins; do
+        if printf '%s\n' $targets | grep -qxF "$n"; then
+          echo "PASS  rust: $n is a [[bin]] target of the workspace"
+        else
+          echo "FAIL  rust: no [[bin]] target named $n in rust/Cargo.toml's workspace"; fail=1
+        fi
+      done
+    else
+      echo "FAIL  rust: cargo metadata failed:"; sed 's/^/      /' "$T/cargo-metadata.err"; fail=1
+    fi
+  else
+    echo "FAIL  rust: rust/MANIFEST exists but cargo is not installed"; fail=1
+  fi
+fi
 [[ $fail -eq 0 ]] && echo "OK: memory-v2 distribution units are complete and importable." || { echo "FAIL: see above"; exit 1; }

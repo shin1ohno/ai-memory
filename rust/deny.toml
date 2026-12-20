@@ -8,7 +8,7 @@ all-features = true
 # Any RustSec advisory or yanked version in the graph fails the check; an exception is
 # added here by a human with the advisory id and the reason.
 yanked = "deny"
-ignore = []
+ignore = [{ id = "RUSTSEC-2026-0543", reason = "chrono is a hard dependency of rmcp 3.9.0 (pinned); no replacement" }]
 
 [licenses]
 confidence-threshold = 0.93

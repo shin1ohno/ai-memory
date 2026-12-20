@@ -1,0 +1,156 @@
+# Builds the compiled ai-memory binaries listed in rust/MANIFEST and publishes them as
+# release bin-<40-hex SHA>, with SHA256SUMS and a build provenance attestation per asset.
+# setup pins each asset's sha256 (cookbooks/lxc-es-memory/files/ai-memory-bin.pin), its
+# CI verifies the attestation (bin/check-ai-memory-pin), and CT 119 fetches the asset
+# anonymously and checks only the sha256 (setup ADR 0013 Decision 8).
+#
+# Three repository settings must be in place first (owner, Rust migration plan section 6):
+# the ai-memory-tags ruleset excludes refs/tags/bin-*, Immutable Releases is on, and the
+# Actions allow-list admits actions/attest-build-provenance and the actions/attest it calls.
+#
+# Two jobs: `build` compiles with a read-only token, so no build script or dependency
+# ever runs next to a token that can write a release or request a signing identity;
+# `publish` holds those permissions and runs no project code.
+#
+# The default target does not use AVX2, which CT 119 lacks: nothing here or in
+# rust/.cargo may raise target-cpu or target-feature.
+name: release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  TARGET: x86_64-unknown-linux-gnu
+  TAG: bin-${{ github.sha }}
+
+jobs:
+  build:
+    name: build
+    # A dispatch from any other branch would publish an unreviewed commit.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      CARGO_AUDITABLE_VERSION: 0.7.7
+      RUSTFLAGS: ""
+    outputs:
+      names: ${{ steps.manifest.outputs.names }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Read rust/MANIFEST
+        id: manifest
+        run: |
+          names=$(sed 's/\r$//; s/^[[:space:]]*//; s/[[:space:]]*$//' rust/MANIFEST | grep -vE '^(#|$)' || true)
+          [ -n "$names" ] || { echo "::error::rust/MANIFEST lists no binary"; exit 1; }
+          for n in $names; do
+            [[ "$n" =~ ^ai-memory-[a-z-]+$ ]] || { echo "::error::bad name in rust/MANIFEST: $n"; exit 1; }
+          done
+          [ -z "$(printf '%s\n' $names | sort | uniq -d)" ] || { echo "::error::duplicate name in rust/MANIFEST"; exit 1; }
+          if grep -rEs 'target-cpu|target-feature' rust/.cargo rust/Cargo.toml; then
+            echo "::error::the release target must not set target-cpu or target-feature (CT 119 has no AVX2)"
+            exit 1
+          fi
+          echo "names=$(printf '%s ' $names)" >> "$GITHUB_OUTPUT"
+
+      # rustup is preinstalled on the runner; toolchain actions are not on the allow-list.
+      - name: Toolchain
+        working-directory: rust
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+          rustc --version
+          cargo --version
+          cargo install cargo-auditable --locked --version "$CARGO_AUDITABLE_VERSION"
+
+      - name: Build
+        working-directory: rust
+        env:
+          NAMES: ${{ steps.manifest.outputs.names }}
+        run: |
+          bins=()
+          for n in $NAMES; do bins+=(--bin "$n"); done
+          cargo auditable build --release --locked --target "$TARGET" "${bins[@]}"
+          mkdir -p ../dist
+          for n in $NAMES; do
+            install -m 755 "target/$TARGET/release/$n" "../dist/$n"
+            "../dist/$n" --version
+          done
+          (cd ../dist && sha256sum -- $NAMES > SHA256SUMS)
+          cat ../dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write      # the release and its bin-<sha> tag
+      id-token: write      # Sigstore signing of the provenance
+      attestations: write  # storing the attestation
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      NAMES: ${{ needs.build.outputs.names }}
+    steps:
+      - name: Refuse a release that already exists
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::release $TAG already exists; releases are immutable"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-dist
+          path: dist
+
+      # The sums file and the asset set must agree before anything is signed.
+      - name: Check the assets
+        run: |
+          cd dist
+          sha256sum --check --strict SHA256SUMS
+          [ "$(awk '{ print $2 }' SHA256SUMS | sort | tr '\n' ' ')" = "$(printf '%s\n' $NAMES | sort | tr '\n' ' ')" ]
+          [ "$(ls -A | sort | tr '\n' ' ')" = "$(printf '%s\n' SHA256SUMS $NAMES | sort | tr '\n' ' ')" ]
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      # Created as a draft so every asset is attached before publishing locks the
+      # release (Immutable Releases), then published.
+      - name: Publish
+        run: |
+          files=()
+          for n in $NAMES; do files+=("dist/$n"); done
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "Compiled ai-memory binaries built by release.yml from $GITHUB_SHA ($TARGET). Pin them by sha256 in setup's ai-memory-bin.pin." \
+            "${files[@]}" dist/SHA256SUMS
+          gh release edit "$TAG" --draft=false
+
+      - name: Check the published release anonymously
+        run: |
+          curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            "https://github.com/$GH_REPO/releases/download/$TAG/SHA256SUMS" -o published-SHA256SUMS
+          cmp published-SHA256SUMS dist/SHA256SUMS
+          echo "published $TAG:"
+          cat published-SHA256SUMS
