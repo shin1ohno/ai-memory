@@ -1329,3 +1329,20 @@ async fn send_raw_http(addr: SocketAddr, req: &str) -> String {
         .expect("send_raw_http timed out waiting for EOF");
     String::from_utf8_lossy(&buf).into_owned()
 }
+
+#[test]
+fn cli_version_exits_zero_before_config_or_bind() {
+    let mut out = Vec::new();
+    let code = crate::handle_cli_args(["ai-memory-auth-proxy", "--version"], &mut out);
+    assert_eq!(code, Some(std::process::ExitCode::SUCCESS));
+    let stdout = String::from_utf8(out).unwrap();
+    let expected = format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    assert_eq!(stdout.trim(), expected);
+
+    let mut out_none = Vec::new();
+    assert_eq!(
+        crate::handle_cli_args(["ai-memory-auth-proxy"], &mut out_none),
+        None
+    );
+    assert!(out_none.is_empty());
+}
