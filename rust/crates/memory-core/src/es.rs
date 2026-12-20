@@ -800,6 +800,20 @@ fn not_superseded() -> Value {
 // Enrichment & embedding helpers
 // --------------------------------------------------------------------------- //
 
+async fn maybe_enrich_with_labels<C: ClaudeClient>(
+    claude: Option<&C>,
+    config: &EsConfig,
+    chunks: &[String],
+    labels: &MemoryLabels,
+) -> Option<Enrichment> {
+    if !config.claude_enrich {
+        return None;
+    }
+    let client = claude?;
+    let text = join_chunks(chunks);
+    enrich(client, &config.enrich, &text, labels).await
+}
+
 async fn maybe_enrich<C: ClaudeClient>(
     claude: Option<&C>,
     config: &EsConfig,
@@ -808,17 +822,12 @@ async fn maybe_enrich<C: ClaudeClient>(
     dataset: Option<&str>,
     doc_key: Option<&str>,
 ) -> Option<Enrichment> {
-    if !config.claude_enrich {
-        return None;
-    }
-    let client = claude?;
     let labels = MemoryLabels {
         tags: tags.unwrap_or(&[]).to_vec(),
         dataset: dataset.map(ToOwned::to_owned),
         doc_key: doc_key.map(ToOwned::to_owned),
     };
-    let text = join_chunks(chunks);
-    enrich(client, &config.enrich, &text, &labels).await
+    maybe_enrich_with_labels(claude, config, chunks, &labels).await
 }
 
 fn embed_inputs(
@@ -1351,8 +1360,8 @@ async fn bulk_index<E: EsBackend>(
 async fn supersede_prior_doc<E: EsBackend>(
     es: &E,
     config: &EsConfig,
-    dataset: &str,
-    doc_key: &str,
+    dataset: &Value,
+    doc_key: &Value,
     new_doc_id: &str,
     now: &str,
 ) -> Result<u64, BackendError> {
@@ -1398,19 +1407,60 @@ pub async fn ingest_chunks<E: EsBackend, M: Embedder, C: ClaudeClient>(
     derived_from: Option<&[String]>,
     tags: Option<&[String]>,
 ) -> Result<usize, BackendError> {
-    let resolved_tags: Vec<String> = match tags {
-        Some(t) => t.to_vec(),
-        None => prior_doc_tags(es, config, dataset, doc_key).await?,
-    };
-    let enrichment = maybe_enrich(
+    ingest_chunks_with_values(
+        es,
+        embedder,
         claude,
         config,
         chunks,
-        Some(&resolved_tags),
-        Some(dataset),
-        Some(doc_key),
+        &Value::String(dataset.to_owned()),
+        &Value::String(doc_key.to_owned()),
+        new_doc_id,
+        provenance,
+        derived_from,
+        tags,
+        None,
     )
-    .await;
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ingest_chunks_with_values<E: EsBackend, M: Embedder, C: ClaudeClient>(
+    es: &E,
+    embedder: &M,
+    claude: Option<&C>,
+    config: &EsConfig,
+    chunks: &[String],
+    dataset: &Value,
+    doc_key: &Value,
+    new_doc_id: &str,
+    provenance: Map<String, Value>,
+    derived_from: Option<&[String]>,
+    tags: Option<&[String]>,
+    labels_override: Option<&MemoryLabels>,
+) -> Result<usize, BackendError> {
+    let resolved_tags: Vec<String> = match tags {
+        Some(t) => t.to_vec(),
+        None => {
+            let ds_str = dataset.as_str().unwrap_or("");
+            let dk_str = doc_key.as_str().unwrap_or("");
+            prior_doc_tags(es, config, ds_str, dk_str).await?
+        }
+    };
+    let enrichment = match labels_override {
+        Some(lbl) => maybe_enrich_with_labels(claude, config, chunks, lbl).await,
+        None => {
+            maybe_enrich(
+                claude,
+                config,
+                chunks,
+                Some(&resolved_tags),
+                dataset.as_str(),
+                doc_key.as_str(),
+            )
+            .await
+        }
+    };
     let emb_inputs = embed_inputs(chunks, enrichment.as_ref(), config);
     let vecs = embed_documents(embedder, &emb_inputs).await?;
     if vecs.len() != chunks.len() {
@@ -1437,8 +1487,8 @@ pub async fn ingest_chunks<E: EsBackend, M: Embedder, C: ClaudeClient>(
         doc.insert("provenance".into(), prov_val.clone());
         doc.insert("use_count".into(), json!(0));
         doc.insert("content_hash".into(), json!(content_hash(chunk)));
-        doc.insert("dataset".into(), json!(dataset));
-        doc.insert("doc_key".into(), json!(doc_key));
+        doc.insert("dataset".into(), dataset.clone());
+        doc.insert("doc_key".into(), doc_key.clone());
         doc.insert("parent_id".into(), json!(new_doc_id));
         doc.insert("chunk_index".into(), json!(i));
         if let Some(df) = derived_from
@@ -1687,6 +1737,10 @@ pub async fn supersede<E: EsBackend>(
             audit_policy_deny("forget", agent, Some(ds));
             return Err(BackendError::PolicyDenied);
         }
+        if grant.is_none() {
+            audit_policy_deny("forget", agent, Some(ds));
+            return Err(BackendError::PolicyDenied);
+        }
         let mut must = vec![
             json!({"term": {"dataset": ds}}),
             json!({"term": {"doc_key": dk}}),
@@ -1694,43 +1748,38 @@ pub async fn supersede<E: EsBackend>(
         if grant == Some(Grant::ClientCredentials) {
             must.push(json!({"term": {"provenance.agent": agent}}));
         }
-        // C-MCP-8: apply authorize_supersede to every matching chunk; refuse the whole call if any is denied.
-        let check_body = json!({
-            "size": DOC_CHUNK_FETCH_LIMIT,
-            "_source": ["provenance"],
-            "query": {
-                "bool": {
-                    "must": must,
-                    "must_not": [{"exists": {"field": "superseded_by"}}]
+        let mut must_not = vec![json!({"exists": {"field": "superseded_by"}})];
+        if grant != Some(Grant::AuthorizationCode) {
+            // C-MCP-8: for any grant other than authorization_code, check size=1 for any
+            // user-stated match (avoiding >2000-chunk fail-open) and also guard _update_by_query.
+            let mut check_must = must.clone();
+            check_must.push(json!({"term": {"provenance.source_class": "user-stated"}}));
+            let check_body = json!({
+                "size": 1,
+                "_source": false,
+                "query": {
+                    "bool": {
+                        "must": check_must,
+                        "must_not": [{"exists": {"field": "superseded_by"}}]
+                    }
                 }
-            }
-        });
-        let check_req =
-            EsRequest::new(Method::Post, format!("/{}/_search", config.knowledge_index))
-                .json(check_body);
-        let check_res = es_call(es, config, check_req).await?;
-        let matching = extract_hits(&check_res);
-        for (_, src) in &matching {
-            let prov = src.get("provenance");
-            let target_sc = prov
-                .and_then(|p| p.get("source_class"))
-                .and_then(|v| v.as_str());
-            let target_agent = prov.and_then(|p| p.get("agent")).and_then(|v| v.as_str());
-            if !authorize_supersede(grant, agent, target_sc, target_agent) {
+            });
+            let check_req =
+                EsRequest::new(Method::Post, format!("/{}/_search", config.knowledge_index))
+                    .json(check_body);
+            let check_res = es_call(es, config, check_req).await?;
+            if !extract_hits(&check_res).is_empty() {
                 audit_policy_deny("forget", agent, Some(ds));
                 return Err(BackendError::PolicyDenied);
             }
-        }
-        if matching.is_empty() {
-            audit_supersede(&format!("dataset={ds},doc_key={dk}"), agent, grant);
-            return Ok(0);
+            must_not.push(json!({"term": {"provenance.source_class": "user-stated"}}));
         }
 
         let body = json!({
             "query": {
                 "bool": {
                     "must": must,
-                    "must_not": [{"exists": {"field": "superseded_by"}}]
+                    "must_not": must_not
                 }
             },
             "script": {
@@ -1795,31 +1844,30 @@ pub async fn revise<E: EsBackend, M: Embedder, C: ClaudeClient>(
         let dataset = hit
             .source
             .get("dataset")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("notes");
-        let doc_key = hit
-            .source
-            .get("doc_key")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| content_hash(content));
+            .cloned()
+            .unwrap_or_else(|| json!("notes"));
+        let doc_key = match hit.source.get("doc_key") {
+            Some(Value::String(s)) if !s.is_empty() => Value::String(s.clone()),
+            Some(v) if !v.is_string() && !v.is_null() => v.clone(),
+            _ => Value::String(content_hash(content)),
+        };
+        let labels = MemoryLabels::from_source(&hit.source);
         let new_doc_id = uuid4_hex();
         let chunks = chunk_text(content, CHUNK_SIZE, CHUNK_OVERLAP);
         let derived = [id.to_owned()];
-        ingest_chunks(
+        ingest_chunks_with_values(
             es,
             embedder,
             claude,
             config,
             &chunks,
-            dataset,
+            &dataset,
             &doc_key,
             &new_doc_id,
             prov,
             Some(&derived),
             Some(&old_tags),
+            Some(&labels),
         )
         .await?;
         if let Some(old_parent) = hit
@@ -2567,6 +2615,163 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, BackendError::PolicyDenied);
         assert_eq!(es.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn revise_knowledge_preserves_empty_and_non_string_dataset_for_egress() {
+        let cfg = EsConfig {
+            claude_enrich: true,
+            enrich: EnrichConfig {
+                egress: crate::rerank::EgressConfig {
+                    data_class: Some("personal".to_owned()),
+                    work_data_markers: None,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let emb = StubEmbedder::ok();
+        let claude = StubClaude(Ok(json!({
+            "tags": ["t"],
+            "summary": "s",
+            "context_header": "h"
+        })));
+
+        // A: non-string dataset ["work"] must not become "notes" and must block enrichment.
+        let es_arr = QueueEs::new(vec![
+            ok_resp(json!({
+                "hits": {
+                    "hits": [{
+                        "_index": "memory-knowledge",
+                        "_id": "old",
+                        "_source": {
+                            "memory_type": "knowledge",
+                            "dataset": ["work"],
+                            "doc_key": "k1",
+                            "parent_id": "p1",
+                            "tags": ["t"],
+                            "provenance": {"agent": "me", "source_class": "user-stated"}
+                        }
+                    }]
+                }
+            })),
+            ok_resp(json!({"items": [], "errors": false})),
+            ok_resp(json!({"updated": 1})),
+            ok_resp(json!({"updated": 1})),
+        ]);
+        now(revise(
+            &es_arr,
+            &emb,
+            Some(&claude),
+            &cfg,
+            "old",
+            "new text",
+            Map::new(),
+            Some(Grant::AuthorizationCode),
+            "me",
+        ))
+        .unwrap();
+        let calls_arr = es_arr.calls.lock().unwrap();
+        if let EsBody::NdJson(ref nd) = calls_arr[1].body {
+            assert!(!nd.contains("enrichment"));
+            assert!(nd.contains(r#""dataset":["work"]"#));
+        } else {
+            panic!("expected ndjson bulk body");
+        }
+
+        // B: empty dataset "" must be kept as "", not replaced with "notes".
+        let es_empty = QueueEs::new(vec![
+            ok_resp(json!({
+                "hits": {
+                    "hits": [{
+                        "_index": "memory-knowledge",
+                        "_id": "old",
+                        "_source": {
+                            "memory_type": "knowledge",
+                            "dataset": "",
+                            "doc_key": "k1",
+                            "parent_id": "p1",
+                            "tags": ["t"],
+                            "provenance": {"agent": "me", "source_class": "user-stated"}
+                        }
+                    }]
+                }
+            })),
+            ok_resp(json!({"items": [], "errors": false})),
+            ok_resp(json!({"updated": 1})),
+            ok_resp(json!({"updated": 1})),
+        ]);
+        now(revise(
+            &es_empty,
+            &emb,
+            Option::<&StubClaude>::None,
+            &cfg,
+            "old",
+            "new text",
+            Map::new(),
+            Some(Grant::AuthorizationCode),
+            "me",
+        ))
+        .unwrap();
+        let calls_empty = es_empty.calls.lock().unwrap();
+        if let EsBody::NdJson(ref nd) = calls_empty[1].body {
+            assert!(nd.contains(r#""dataset":"""#));
+        } else {
+            panic!("expected ndjson bulk body");
+        }
+    }
+
+    #[test]
+    fn supersede_by_dataset_doc_key_uses_size1_user_stated_guard_and_must_not() {
+        let cfg = EsConfig::default();
+
+        // Missing grant is refused immediately.
+        let es_none = QueueEs::new(vec![]);
+        let err_none = now(supersede(
+            &es_none,
+            &cfg,
+            None,
+            Some("notes"),
+            Some("k1"),
+            None,
+            "alice",
+            None,
+        ))
+        .unwrap_err();
+        assert_eq!(err_none, BackendError::PolicyDenied);
+
+        // ClientCredentials with no user-stated chunks sends size=1 check, then _update_by_query with must_not user-stated.
+        let es_cc = QueueEs::new(vec![
+            ok_resp(json!({"hits": {"hits": []}})),
+            ok_resp(json!({"updated": 2})),
+        ]);
+        let count = now(supersede(
+            &es_cc,
+            &cfg,
+            None,
+            Some("notes"),
+            Some("k1"),
+            Some(Grant::ClientCredentials),
+            "alice",
+            None,
+        ))
+        .unwrap();
+        assert_eq!(count, 2);
+        let calls = es_cc.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        if let EsBody::Json(ref search_body) = calls[0].body {
+            assert_eq!(search_body["size"], 1);
+            let s = search_body.to_string();
+            assert!(s.contains("user-stated"));
+        } else {
+            panic!("expected json search body");
+        }
+        if let EsBody::Json(ref upd_body) = calls[1].body {
+            let s = upd_body["query"]["bool"]["must_not"].to_string();
+            assert!(s.contains("user-stated"));
+        } else {
+            panic!("expected json update body");
+        }
     }
 
     #[test]
