@@ -141,7 +141,7 @@ fn python_json_dumps(v: &Value, sort_keys: bool) -> String {
             let mut out = String::from("{");
             if sort_keys {
                 let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                entries.sort_by_key(|(a, _)| *a);
                 for (i, (k, val)) in entries.into_iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
