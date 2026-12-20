@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -142,6 +142,7 @@ pub struct Metrics {
     path: Option<PathBuf>,
     configured_clients: HashSet<String>,
     inner: Mutex<MetricsInner>,
+    write_lock: Mutex<()>,
 }
 
 impl Metrics {
@@ -198,6 +199,7 @@ impl Metrics {
             path: normalized_path,
             configured_clients,
             inner: Mutex::new(MetricsInner::default()),
+            write_lock: Mutex::new(()),
         }
     }
 
@@ -367,16 +369,22 @@ impl Metrics {
 
     /// Atomically publish the rendered metrics to `self.path`.
     ///
-    /// Returns `Ok(())` without writing if no path is configured.
+    /// Performs synchronous file I/O; async callers should run periodic
+    /// flushes via `tokio::task::spawn_blocking`. Returns `Ok(())` without
+    /// writing if no path is configured.
     pub fn flush(&self) -> io::Result<()> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
+        let _write_guard = self.write_lock.lock().expect("metrics write lock poisoned");
         let content = self.render();
         atomic_write_textfile(path, ".memory-", content.as_bytes())
     }
 
     /// Publish metrics, logging a warning (without sensitive values) on failure.
+    ///
+    /// Performs synchronous file I/O; async callers should invoke this inside
+    /// `tokio::task::spawn_blocking`.
     pub fn flush_logging_errors(&self) {
         if let Err(err) = self.flush() {
             tracing::warn!(kind = ?err.kind(), "Metric write failed");
@@ -420,6 +428,7 @@ impl Default for JwksInner {
 pub struct JwksMetrics {
     path: Option<PathBuf>,
     inner: Mutex<JwksInner>,
+    write_lock: Mutex<()>,
 }
 
 impl JwksMetrics {
@@ -445,10 +454,14 @@ impl JwksMetrics {
         Self {
             path: path.filter(|p| !p.as_os_str().is_empty()),
             inner: Mutex::new(JwksInner::default()),
+            write_lock: Mutex::new(()),
         }
     }
 
     /// Record a JWKS fetch attempt and publish the updated textfile.
+    ///
+    /// Calls [`Self::flush`] synchronously; async callers should wrap this in
+    /// `tokio::task::spawn_blocking` so textfile I/O never blocks the executor.
     pub fn record_fetch(&self, elapsed: Duration, outcome: FetchOutcome) {
         {
             let mut inner = self.inner.lock().expect("jwks metrics mutex poisoned");
@@ -510,6 +523,7 @@ impl JwksMetrics {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
+        let _write_guard = self.write_lock.lock().expect("jwks write lock poisoned");
         let content = self.render();
         atomic_write_textfile(path, ".jwks-", content.as_bytes())
     }
@@ -593,6 +607,7 @@ fn atomic_write_textfile(path: &Path, prefix: &str, bytes: &[u8]) -> io::Result<
             .create_new(true)
             .mode(0o644)
             .open(&tmp_path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
         file.write_all(bytes)?;
         file.flush()?;
         drop(file);
@@ -826,5 +841,25 @@ mod tests {
         metric.count("requests_total", &[("custom", "a\"b\\c\nd")]);
         let rendered = metric.render();
         assert!(rendered.contains("memory_mcp_requests_total{custom=\"a\\\"b\\\\c\\nd\"} 1"));
+    }
+
+    #[test]
+    fn flush_ignores_restrictive_umask() {
+        unsafe extern "C" {
+            fn umask(mask: u32) -> u32;
+        }
+        let dir = TestDir::new("umask");
+        let path = dir.path.join("metric.prom");
+        let metric = Metrics::with_config(Component::Proxy, Some(path.clone()), "", "");
+        metric.count("requests_total", &[]);
+
+        // SAFETY: process-wide umask is restored immediately after flush().
+        let prev = unsafe { umask(0o077) };
+        let res = metric.flush();
+        unsafe { umask(prev) };
+        res.expect("flush succeeds under umask 077");
+
+        let mode = fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 }

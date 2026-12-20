@@ -7,7 +7,7 @@ use std::fmt;
 
 use opentelemetry::KeyValue;
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_otlp::{SpanExporter, WithExportConfig as _};
+use opentelemetry_otlp::SpanExporter;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing_subscriber::EnvFilter;
@@ -32,7 +32,10 @@ impl OtelConfig {
     pub fn from_env(default_service_name: &str) -> Self {
         let service_name = std::env::var("OTEL_SERVICE_NAME").ok();
         let deployment_environment = std::env::var("DEPLOYMENT_ENVIRONMENT").ok();
-        let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
+        let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok());
         Self::from_values(
             default_service_name,
             service_name.as_deref(),
@@ -180,11 +183,10 @@ fn build_tracer_provider(config: &OtelConfig) -> Result<SdkTracerProvider, Telem
         ))
         .build();
 
-    let mut exporter_builder = SpanExporter::builder().with_http();
-    if let Some(endpoint) = config.otlp_endpoint.as_deref() {
-        exporter_builder = exporter_builder.with_endpoint(endpoint.to_owned());
-    }
-    let exporter = exporter_builder
+    // Let opentelemetry-otlp read OTEL_EXPORTER_OTLP_TRACES_ENDPOINT (verbatim)
+    // and OTEL_EXPORTER_OTLP_ENDPOINT (base URL, appends /v1/traces) from env.
+    let exporter = SpanExporter::builder()
+        .with_http()
         .build()
         .map_err(TelemetryError::ExporterBuild)?;
 
@@ -247,5 +249,27 @@ mod tests {
         tracing::info!("structured log smoke check with OTel disabled");
         guard.shutdown();
         assert!(!guard.is_otel_enabled());
+    }
+
+    #[test]
+    fn otel_base_url_builds_exporter_without_network() {
+        // Verify base URL (without /v1/traces) is accepted by opentelemetry-otlp
+        // when read from env, and no network connection is made at build time.
+        let cfg = OtelConfig::from_values(
+            "ai-memory-auth-proxy",
+            None,
+            None,
+            Some("http://127.0.0.1:4318"),
+        );
+        assert!(cfg.is_enabled());
+        // SAFETY: unit test runs without other threads mutating OTEL_EXPORTER_OTLP_ENDPOINT.
+        unsafe {
+            std::env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318");
+        }
+        let provider = build_tracer_provider(&cfg).expect("build provider with base URL");
+        unsafe {
+            std::env::remove_var("OTEL_EXPORTER_OTLP_ENDPOINT");
+        }
+        let _ = provider.shutdown();
     }
 }
