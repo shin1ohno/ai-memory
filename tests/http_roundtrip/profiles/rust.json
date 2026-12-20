@@ -1,0 +1,13 @@
+{
+  "name": "rust",
+  "comment": "The Rust implementation from this checkout (Milestone A: auth-proxy only). Build with `make rust-build` so rust/target/debug/ai-memory-auth-proxy exists. {repo} is the repository root and {port} the port the suite picked. mcp and maint will be added in Milestone B (W4).",
+  "proxy": {
+    "argv": [
+      "{repo}/rust/target/debug/ai-memory-auth-proxy"
+    ],
+    "cwd": "{repo}",
+    "env": {
+      "PORT": "{port}"
+    }
+  }
+}
