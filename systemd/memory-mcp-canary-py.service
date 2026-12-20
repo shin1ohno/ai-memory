@@ -1,0 +1,30 @@
+[Unit]
+Description=memory-mcp v2 canary server (Python :18012, isolated canary indices)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/es-memory/app-v2
+EnvironmentFile=/opt/es-memory/memory-v2.env
+EnvironmentFile=-/opt/es-memory/canary-proxy-secret.env
+Environment=FACT_INDEX=rust-canary-fact
+Environment=KNOWLEDGE_INDEX=rust-canary-knowledge
+Environment=EPISODE_INDEX=rust-canary-episode
+Environment=STATS_INDEX=rust-canary-stats
+Environment=ALL_ALIAS=rust-canary-all
+Environment=SESSION_INDEX=rust-canary-session
+Environment=SESSION_MESSAGE_INDEX=rust-canary-session-message
+Environment=SHADOW_READONLY=0
+Environment="CLIENT_POLICY=memory-keeper=;monitoring-prober=;memory-mirror=ingest,forget@file-memory;session-search-pro-dev=;session-search-mini=;session-search-neo="
+ExecStart=/opt/es-memory/venv/bin/uvicorn server:app --host 127.0.0.1 --port 18012 --workers 1 --no-access-log
+Restart=on-failure
+RestartSec=5
+MemoryMax=1024M
+LimitNOFILE=65536
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

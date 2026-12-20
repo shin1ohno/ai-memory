@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# L1 rollback for ai-memory W3-W5 cutover stages (S0, S1, S1T, S2R, S2, S3, S4, S5).
+# Deployed to /opt/es-memory/rollback/l1 on CT 119. Idempotent per stage.
+# Never kills an in-flight memory-session-maint.service run.
+set -euo pipefail
+
+ROLLBACK_DIR="${ROLLBACK_DIR:-/opt/es-memory/rollback}"
+RUN_SYSTEMD_DIR="${RUN_SYSTEMD_DIR:-/run/systemd/system}"
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+WAIT_PORT_HOST="${WAIT_PORT_HOST:-127.0.0.1}"
+WAIT_PORT="${WAIT_PORT:-8010}"
+WAIT_TIMEOUT="${WAIT_TIMEOUT:-30}"
+
+usage() {
+  echo "Usage: $0 <S0|S1|S1T|S2R|S2|S3|S4|S5>" >&2
+  exit 2
+}
+
+[ "$#" -eq 1 ] || usage
+stage=$1
+
+install_proxy_dropin() {
+  install -D -m 644 \
+    "$ROLLBACK_DIR/memory-v2-proxy.l1.conf" \
+    "$RUN_SYSTEMD_DIR/memory-v2-proxy.service.d/l1.conf"
+}
+
+install_maint_dropin() {
+  install -D -m 644 \
+    "$ROLLBACK_DIR/memory-session-maint.py.conf" \
+    "$RUN_SYSTEMD_DIR/memory-session-maint.service.d/l1.conf"
+}
+
+wait_listen_8010() {
+  if [ -n "${SKIP_WAIT_8010:-}" ]; then
+    return 0
+  fi
+  local i=0
+  while [ "$i" -lt "$WAIT_TIMEOUT" ]; do
+    if python3 -c "import socket, sys; s = socket.socket(); s.settimeout(0.5); s.connect((sys.argv[1], int(sys.argv[2]))); s.close()" "$WAIT_PORT_HOST" "$WAIT_PORT" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  echo "ERROR: ${WAIT_PORT_HOST}:${WAIT_PORT} did not listen within ${WAIT_TIMEOUT}s" >&2
+  return 1
+}
+
+case "$stage" in
+  S0)
+    "$SYSTEMCTL" stop memory-v2-proxy
+    "$SYSTEMCTL" start memory-v2-proxy-py
+    ;;
+  S1|S1T)
+    "$SYSTEMCTL" stop memory-v2-proxy-rs memory-mcp-rs memory-mcp-canary-rs memory-mcp-canary-py
+    "$SYSTEMCTL" stop memory-v2-proxy
+    "$SYSTEMCTL" start memory-v2-proxy-py
+    ;;
+  S2R)
+    install_proxy_dropin
+    "$SYSTEMCTL" daemon-reload
+    "$SYSTEMCTL" restart memory-v2-proxy
+    "$SYSTEMCTL" stop memory-mcp-rs
+    ;;
+  S2|S3)
+    "$SYSTEMCTL" stop memory-session-maint.timer
+    install_proxy_dropin
+    install_maint_dropin
+    "$SYSTEMCTL" daemon-reload
+    "$SYSTEMCTL" restart memory-v2-proxy
+    "$SYSTEMCTL" stop memory-mcp-rs
+    "$SYSTEMCTL" start memory-session-maint.timer
+    ;;
+  S4)
+    "$SYSTEMCTL" stop memory-session-maint.timer
+    install_proxy_dropin
+    install_maint_dropin
+    "$SYSTEMCTL" daemon-reload
+    "$SYSTEMCTL" stop memory-mcp-v2
+    "$SYSTEMCTL" start memory-mcp-v2-py
+    wait_listen_8010
+    "$SYSTEMCTL" restart memory-v2-proxy
+    "$SYSTEMCTL" stop memory-mcp-rs
+    "$SYSTEMCTL" start memory-session-maint.timer
+    ;;
+  S5)
+    "$SYSTEMCTL" stop memory-session-maint.timer
+    install_maint_dropin
+    "$SYSTEMCTL" daemon-reload
+    "$SYSTEMCTL" stop memory-mcp-v2
+    "$SYSTEMCTL" start memory-mcp-v2-py
+    wait_listen_8010
+    "$SYSTEMCTL" start memory-session-maint.timer
+    ;;
+  *)
+    usage
+    ;;
+esac

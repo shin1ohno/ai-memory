@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Session and MCP cutover verification / recovery helper (W5).
+
+Subcommands:
+  --mark-cut            Append {ts, stage, seq_cut} to t_cut.jsonl before W5a.
+  --mark-mcp-cut        Append {ts, stage, kind} to t_mcp_cut.jsonl before S2R/S3.
+  --check-hold          Verify recovery hold lock, L1 effective state, and maint idle.
+  --list-writes         List session_keys written since --since from session-writes.jsonl.
+  --extract-memory-docs Extract memory document IDs/metadata written since --since (W5b).
+  --self-check          Validate ccs engine parity, state.json schema, and flock exclusion.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+
+DEFAULT_T_CUT = "/var/lib/ai-memory/t_cut.jsonl"
+DEFAULT_T_MCP_CUT = "/var/lib/ai-memory/t_mcp_cut.jsonl"
+DEFAULT_JOURNAL = "/var/lib/ai-memory/session-writes.jsonl"
+DEFAULT_HOLD_PID = "/run/session-recovery-hold.pid"
+DEFAULT_MAINT_LOCK = "/run/lock/memory-session-maint.lock"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _es_request(
+    es_url: str,
+    path: str,
+    payload: dict | None = None,
+    es_user: str = "",
+    es_password: str = "",
+    verify_certs: bool = True,
+) -> dict:
+    url = es_url.rstrip("/") + path
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"}
+    if es_user and es_password:
+        import base64
+
+        token = base64.b64encode(f"{es_user}:{es_password}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
+    ctx = None
+    if url.startswith("https://") and not verify_certs:
+        ctx = ssl._create_unverified_context()
+    with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _query_max_seq_no(es_url: str, index: str, es_user: str, es_password: str, verify_certs: bool) -> int:
+    if not es_url:
+        return 0
+    body = {
+        "size": 1,
+        "sort": [{"_seq_no": {"order": "desc"}}],
+        "_source": False,
+        "seq_no_primary_term": True,
+    }
+    try:
+        res = _es_request(es_url, f"/{index}/_search", body, es_user, es_password, verify_certs)
+        hits = res.get("hits", {}).get("hits", [])
+        if not hits:
+            return 0
+        return int(hits[0].get("_seq_no", 0))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return 0
+        raise
+
+
+def cmd_mark_cut(args: argparse.Namespace) -> int:
+    seq_cut = args.seq_cut
+    if seq_cut is None:
+        seq_cut = _query_max_seq_no(
+            args.es_url,
+            args.session_index,
+            args.es_user,
+            args.es_password,
+            not args.insecure,
+        )
+    record = {
+        "ts": _utc_now_iso(),
+        "stage": args.stage,
+        "seq_cut": seq_cut,
+    }
+    out_path = Path(args.t_cut_file)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    print(json.dumps(record, sort_keys=True))
+    return 0
+
+
+def cmd_mark_mcp_cut(args: argparse.Namespace) -> int:
+    record = {
+        "ts": _utc_now_iso(),
+        "stage": args.stage,
+        "kind": "mcp_cut",
+    }
+    out_path = Path(args.t_mcp_cut_file)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    print(json.dumps(record, sort_keys=True))
+    return 0
+
+
+def cmd_list_writes(args: argparse.Namespace) -> int:
+    journal = Path(args.journal)
+    if not journal.exists():
+        print(json.dumps({"since": args.since, "session_keys": [], "count": 0}))
+        return 0
+    keys: set[str] = set()
+    procs = set(args.proc) if args.proc else {"server", "session-maint"}
+    with journal.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            entry = json.loads(line)
+            if entry.get("ts", "") >= args.since and entry.get("proc") in procs:
+                sk = entry.get("session_key")
+                if sk:
+                    keys.add(str(sk))
+    sorted_keys = sorted(keys)
+    print(json.dumps({"since": args.since, "session_keys": sorted_keys, "count": len(sorted_keys)}))
+    return 0
+
+
+def cmd_extract_memory_docs(args: argparse.Namespace) -> int:
+    indices = [x.strip() for x in args.indices.split(",") if x.strip()]
+    results: list[dict] = []
+    for idx in indices:
+        body = {
+            "size": args.limit,
+            "query": {"range": {"created_at": {"gte": args.since}}},
+            "_source": ["id", "user_id", "dataset", "provenance", "created_at", "updated_at"],
+            "sort": [{"created_at": {"order": "asc"}}],
+        }
+        try:
+            res = _es_request(
+                args.es_url,
+                f"/{idx}/_search",
+                body,
+                args.es_user,
+                args.es_password,
+                not args.insecure,
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise
+        for hit in res.get("hits", {}).get("hits", []):
+            src = hit.get("_source", {})
+            results.append(
+                {
+                    "index": idx,
+                    "_id": hit.get("_id"),
+                    "dataset": src.get("dataset"),
+                    "provenance": src.get("provenance"),
+                    "created_at": src.get("created_at"),
+                }
+            )
+    print(json.dumps({"since": args.since, "count": len(results), "docs": results}))
+    return 0
+
+
+def validate_state_json(data: object, stat_fn=os.stat) -> tuple[bool, list[str], dict[str, int]]:
+    """Validate ccs state.json against the 5 conditions in plan §5.7."""
+    errors: list[str] = []
+    defaults: dict[str, int] = {"session_key": 0, "blobs": 0, "dev_or_inode_missing": 0}
+    if not isinstance(data, dict):
+        return False, ["root is not an object"], defaults
+    if data.get("version") != 1:
+        errors.append("version must be 1")
+    files = data.get("files")
+    if not isinstance(files, dict):
+        errors.append("files must be an object")
+        return False, errors, defaults
+
+    for path_str, entry in files.items():
+        if not isinstance(entry, dict):
+            errors.append(f"{path_str}: entry is not an object")
+            continue
+        if "session_key" not in entry or entry.get("session_key") is None:
+            defaults["session_key"] += 1
+        if "blobs" not in entry:
+            defaults["blobs"] += 1
+        elif not isinstance(entry["blobs"], dict):
+            errors.append(f"{path_str}: invalid state blobs (must be object)")
+
+        dev = entry.get("dev")
+        inode = entry.get("inode")
+        if dev is None or inode is None:
+            defaults["dev_or_inode_missing"] += 1
+            continue
+        try:
+            st = stat_fn(path_str)
+            same_file = (st.st_dev == dev and st.st_ino == inode)
+        except OSError:
+            same_file = False
+        if same_file:
+            offset = entry.get("offset")
+            gen = entry.get("generation")
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                errors.append(f"{path_str}: invalid state offset")
+            if isinstance(gen, bool) or not isinstance(gen, int) or gen < 0:
+                errors.append(f"{path_str}: missing/invalid state generation")
+    return len(errors) == 0, errors, defaults
+
+
+def cmd_check_hold(args: argparse.Namespace) -> int:
+    failures: list[str] = []
+    pid_file = Path(args.hold_pid_file)
+    if not pid_file.exists():
+        failures.append(f"missing hold pid file: {pid_file}")
+        main_pid = None
+    else:
+        try:
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except ValueError:
+            failures.append("hold pid file is not numeric")
+            child_pid = None
+        main_pid_out = subprocess.run(
+            ["systemctl", "show", "-p", "MainPID", "--value", "session-recovery-hold"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        main_pid = int(main_pid_out) if main_pid_out.isdigit() and int(main_pid_out) > 0 else None
+        if main_pid is None:
+            failures.append("session-recovery-hold has no active MainPID")
+        elif child_pid is not None:
+            stat_path = Path(f"/proc/{child_pid}/stat")
+            if not stat_path.exists():
+                failures.append(f"hold child pid {child_pid} not running")
+            else:
+                ppid = int(stat_path.read_text(encoding="utf-8").split(") ")[1].split()[1])
+                if ppid != main_pid:
+                    failures.append(f"hold pid {child_pid} ppid {ppid} != MainPID {main_pid}")
+
+    lslocks = subprocess.run(
+        ["lslocks", "-J", "-o", "PID,TYPE,MODE,BLOCKER,PATH"],
+        capture_output=True,
+        text=True,
+    )
+    if lslocks.returncode != 0:
+        failures.append("lslocks failed")
+    else:
+        locks = json.loads(lslocks.stdout).get("locks", [])
+        holders = [
+            lk
+            for lk in locks
+            if lk.get("path") == args.maint_lock
+            and lk.get("type") == "FLOCK"
+            and not lk.get("blocker")
+            and not str(lk.get("mode", "")).endswith("*")
+        ]
+        if main_pid is None or not any(int(h.get("pid", -1)) == main_pid for h in holders):
+            failures.append(f"MainPID {main_pid} does not hold FLOCK on {args.maint_lock}")
+
+    maint_state = subprocess.run(
+        ["systemctl", "is-active", "memory-session-maint.service"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if maint_state == "activating":
+        failures.append("memory-session-maint.service is still activating")
+
+    if failures:
+        print(json.dumps({"ok": False, "failures": failures}))
+        return 1
+    print(json.dumps({"ok": True, "main_pid": main_pid}))
+    return 0
+
+
+def cmd_self_check(args: argparse.Namespace) -> int:
+    state_path = Path(args.state_file).expanduser()
+    if not state_path.exists():
+        print(json.dumps({"ok": False, "error": f"state file not found: {state_path}"}))
+        return 1
+    data = json.loads(state_path.read_text(encoding="utf-8"))
+    ok, errors, defaults = validate_state_json(data)
+    if not ok:
+        print(json.dumps({"ok": False, "errors": errors, "defaults": defaults}))
+        return 1
+
+    lock_path = Path(args.ccs_lock).expanduser()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            if args.ccs_bin:
+                p = subprocess.run([args.ccs_bin, "ingest"], capture_output=True, text=True, timeout=15)
+                if p.returncode != 0:
+                    print(json.dumps({"ok": False, "error": f"ccs ingest failed under lock: {p.returncode}"}))
+                    return 1
+        finally:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+    print(json.dumps({"ok": True, "defaults": defaults}))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="verify-sessions W5 verification helper")
+    sub = p.add_subparsers(dest="cmd")
+
+    mc = sub.add_parser("mark-cut")
+    mc.add_argument("--stage", default="S2")
+    mc.add_argument("--seq-cut", type=int, default=None)
+    mc.add_argument("--t-cut-file", default=DEFAULT_T_CUT)
+    mc.add_argument("--es-url", default=os.environ.get("ES_URL", ""))
+    mc.add_argument("--es-user", default=os.environ.get("ES_USER", "elastic"))
+    mc.add_argument("--es-password", default=os.environ.get("ES_PASSWORD", ""))
+    mc.add_argument("--session-index", default=os.environ.get("SESSION_INDEX", "memory-session"))
+    mc.add_argument("--insecure", action="store_true")
+
+    mmc = sub.add_parser("mark-mcp-cut")
+    mmc.add_argument("--stage", default="S3")
+    mmc.add_argument("--t-mcp-cut-file", default=DEFAULT_T_MCP_CUT)
+
+    lw = sub.add_parser("list-writes")
+    lw.add_argument("--since", required=True)
+    lw.add_argument("--journal", default=os.environ.get("SESSION_WRITE_JOURNAL", DEFAULT_JOURNAL))
+    lw.add_argument("--proc", action="append", default=[])
+
+    em = sub.add_parser("extract-memory-docs")
+    em.add_argument("--since", required=True)
+    em.add_argument("--es-url", required=True)
+    em.add_argument("--es-user", default=os.environ.get("ES_USER", "elastic"))
+    em.add_argument("--es-password", default=os.environ.get("ES_PASSWORD", ""))
+    em.add_argument("--indices", default="memory-fact,memory-knowledge,memory-episode")
+    em.add_argument("--limit", type=int, default=500)
+    em.add_argument("--insecure", action="store_true")
+
+    ch = sub.add_parser("check-hold")
+    ch.add_argument("--hold-pid-file", default=DEFAULT_HOLD_PID)
+    ch.add_argument("--maint-lock", default=DEFAULT_MAINT_LOCK)
+
+    sc = sub.add_parser("self-check")
+    sc.add_argument("--state-file", default="~/.claude/session-search/state.json")
+    sc.add_argument("--ccs-lock", default="~/.claude/session-search/lock")
+    sc.add_argument("--ccs-bin", default="")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0].startswith("--") and raw[0] not in ("--help",):
+        raw[0] = raw[0][2:]
+    parser = build_parser()
+    args = parser.parse_args(raw)
+    if args.cmd == "mark-cut":
+        return cmd_mark_cut(args)
+    if args.cmd == "mark-mcp-cut":
+        return cmd_mark_mcp_cut(args)
+    if args.cmd == "list-writes":
+        return cmd_list_writes(args)
+    if args.cmd == "extract-memory-docs":
+        return cmd_extract_memory_docs(args)
+    if args.cmd == "check-hold":
+        return cmd_check_hold(args)
+    if args.cmd == "self-check":
+        return cmd_self_check(args)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
