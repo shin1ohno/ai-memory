@@ -878,7 +878,7 @@ mod tests {
                                     serde_json::from_value(expect["counts"].clone()).unwrap();
                                 if out != want_rec || counts != want_counts {
                                     failures.push(format!(
-                                        "line {idx} ({id}) mask_line record mismatch"
+                                        "line {idx} ({id}) mask_line record mismatch: got={out} want={want_rec} counts={counts:?} want_counts={want_counts:?}"
                                     ));
                                 }
                                 mask_line_record += 1;
