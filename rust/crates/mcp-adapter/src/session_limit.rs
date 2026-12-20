@@ -26,10 +26,45 @@ struct SessionEntry {
 }
 
 #[derive(Debug)]
+struct TrackerState {
+    sessions: HashMap<String, SessionEntry>,
+    pending: usize,
+}
+
+#[derive(Debug)]
 pub struct SessionTracker {
     max_sessions: usize,
     idle_timeout: Duration,
-    sessions: Mutex<HashMap<String, SessionEntry>>,
+    state: Mutex<TrackerState>,
+}
+
+pub struct SessionReservation {
+    tracker: Arc<SessionTracker>,
+    committed: bool,
+}
+
+impl SessionReservation {
+    pub fn commit(mut self, id: String) {
+        self.committed = true;
+        let mut st = self.tracker.state.lock().unwrap();
+        st.pending = st.pending.saturating_sub(1);
+        st.sessions.insert(
+            id,
+            SessionEntry {
+                in_flight: 0,
+                last_activity: Instant::now(),
+            },
+        );
+    }
+}
+
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.tracker.state.lock().unwrap();
+            st.pending = st.pending.saturating_sub(1);
+        }
+    }
 }
 
 impl SessionTracker {
@@ -37,21 +72,33 @@ impl SessionTracker {
         Self {
             max_sessions,
             idle_timeout,
-            sessions: Mutex::new(HashMap::new()),
+            state: Mutex::new(TrackerState {
+                sessions: HashMap::new(),
+                pending: 0,
+            }),
         }
     }
 
     pub fn active_count(&self) -> usize {
-        self.sessions.lock().unwrap().len()
+        self.state.lock().unwrap().sessions.len()
     }
 
-    pub fn is_at_capacity(&self) -> bool {
-        self.sessions.lock().unwrap().len() >= self.max_sessions
+    /// Atomically check capacity and reserve one session slot.
+    pub fn try_reserve(self: &Arc<Self>) -> Option<SessionReservation> {
+        let mut st = self.state.lock().unwrap();
+        if st.sessions.len() + st.pending >= self.max_sessions {
+            return None;
+        }
+        st.pending += 1;
+        Some(SessionReservation {
+            tracker: Arc::clone(self),
+            committed: false,
+        })
     }
 
     pub fn register(&self, id: String) {
-        let mut map = self.sessions.lock().unwrap();
-        map.insert(
+        let mut st = self.state.lock().unwrap();
+        st.sessions.insert(
             id,
             SessionEntry {
                 in_flight: 0,
@@ -61,13 +108,13 @@ impl SessionTracker {
     }
 
     pub fn remove(&self, id: &str) {
-        self.sessions.lock().unwrap().remove(id);
+        self.state.lock().unwrap().sessions.remove(id);
     }
 
     /// Increment `in_flight` for an existing session, returning `true` if tracked.
     pub fn begin_request(&self, id: &str) -> bool {
-        let mut map = self.sessions.lock().unwrap();
-        if let Some(entry) = map.get_mut(id) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(entry) = st.sessions.get_mut(id) {
             entry.in_flight += 1;
             true
         } else {
@@ -77,8 +124,8 @@ impl SessionTracker {
 
     /// Decrement `in_flight` and reset `last_activity` when the request (or open GET) ends.
     pub fn end_request(&self, id: &str) {
-        let mut map = self.sessions.lock().unwrap();
-        if let Some(entry) = map.get_mut(id) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(entry) = st.sessions.get_mut(id) {
             entry.in_flight = entry.in_flight.saturating_sub(1);
             entry.last_activity = Instant::now();
         }
@@ -86,8 +133,9 @@ impl SessionTracker {
 
     /// Remove and return all sessions whose idle timer has elapsed with zero in-flight requests.
     pub fn take_expired(&self, now: Instant) -> Vec<String> {
-        let mut map = self.sessions.lock().unwrap();
-        let expired: Vec<String> = map
+        let mut st = self.state.lock().unwrap();
+        let expired: Vec<String> = st
+            .sessions
             .iter()
             .filter(|(_, entry)| {
                 entry.in_flight == 0 && now.duration_since(entry.last_activity) >= self.idle_timeout
@@ -95,7 +143,7 @@ impl SessionTracker {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &expired {
-            map.remove(id);
+            st.sessions.remove(id);
         }
         expired
     }
@@ -186,15 +234,19 @@ where
             .header(&req, HEADER_SESSION_ID)
             .map(str::to_owned);
 
-        if method.eq_ignore_ascii_case("POST")
-            && req_session_id.is_none()
-            && self.tracker.is_at_capacity()
-        {
-            let resp = self
-                .bridge
-                .service_unavailable("Service Unavailable: maximum active sessions reached");
-            return Box::pin(std::future::ready(Ok(resp)));
-        }
+        let reservation = if method.eq_ignore_ascii_case("POST") && req_session_id.is_none() {
+            match self.tracker.try_reserve() {
+                Some(res) => Some(res),
+                None => {
+                    let resp = self.bridge.service_unavailable(
+                        "Service Unavailable: maximum active sessions reached",
+                    );
+                    return Box::pin(std::future::ready(Ok(resp)));
+                }
+            }
+        } else {
+            None
+        };
 
         let tracked_in_flight = req_session_id
             .as_deref()
@@ -219,7 +271,11 @@ where
 
             if method.eq_ignore_ascii_case("POST") && req_session_id.is_none() && status == 200 {
                 if let Some(new_sid) = bridge.response_header(&resp, HEADER_SESSION_ID) {
-                    tracker.register(new_sid.to_owned());
+                    if let Some(res) = reservation {
+                        res.commit(new_sid.to_owned());
+                    } else {
+                        tracker.register(new_sid.to_owned());
+                    }
                 }
             } else if method.eq_ignore_ascii_case("DELETE")
                 && (200..300).contains(&status)
@@ -268,15 +324,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tracker_suspends_expiration_while_in_flight() {
-        let tracker = SessionTracker::new(2, Duration::from_secs(2));
-        tracker.register("s1".to_owned());
-        assert!(!tracker.is_at_capacity());
-        tracker.register("s2".to_owned());
-        assert!(tracker.is_at_capacity());
+    fn tracker_suspends_expiration_while_in_flight_and_reserves_atomically() {
+        let tracker = Arc::new(SessionTracker::new(2, Duration::from_secs(1800)));
+        let r1 = tracker.try_reserve().expect("slot 1");
+        let r2 = tracker.try_reserve().expect("slot 2");
+        assert!(
+            tracker.try_reserve().is_none(),
+            "capacity reached atomically"
+        );
+        r1.commit("s1".to_owned());
+        r2.commit("s2".to_owned());
+
+        // Idle past rmcp's 300 s default does not expire when idle_timeout is 1800 s.
+        let now = Instant::now();
+        assert!(
+            tracker
+                .take_expired(now + Duration::from_secs(301))
+                .is_empty()
+        );
 
         assert!(tracker.begin_request("s1"));
-        let later = Instant::now() + Duration::from_secs(5);
+        let later = now + Duration::from_secs(1805);
         // s1 has in_flight=1 so only s2 expires.
         let expired = tracker.take_expired(later);
         assert_eq!(expired, vec!["s2".to_owned()]);
@@ -287,7 +355,7 @@ mod tests {
         assert!(tracker.take_expired(Instant::now()).is_empty());
 
         // After idle_timeout elapses with in_flight=0, s1 expires.
-        let expired2 = tracker.take_expired(Instant::now() + Duration::from_secs(3));
+        let expired2 = tracker.take_expired(Instant::now() + Duration::from_secs(1801));
         assert_eq!(expired2, vec!["s1".to_owned()]);
         assert_eq!(tracker.active_count(), 0);
     }

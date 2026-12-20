@@ -427,6 +427,30 @@ mod tests {
         let s_json: Value = serde_json::from_slice(&s_bytes).unwrap();
         assert_eq!(s_json["raw_path"], "/ingest%2Ftest");
 
+        // 1b. Non-loopback Host is rejected by rmcp's default allowlist (403).
+        let evil_req = Request::builder()
+            .method("POST")
+            .uri(MCP_PATH)
+            .header("host", "evil.example")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "evil", "version": "1"}
+                    }
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let evil_resp = app.clone().oneshot(evil_req).await.unwrap();
+        assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
+
         // 2. Non-initialize without session ID -> 400.
         let (status, _, _) = mcp_post(
             &app,

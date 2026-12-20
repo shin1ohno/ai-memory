@@ -2,6 +2,7 @@
 //!
 //! Owner: `S-A3`.
 
+use std::fmt;
 use std::time::Duration;
 
 use memory_core::voyage::{
@@ -11,12 +12,22 @@ use memory_core::voyage::{
 use memory_core::{EsBackend, EsBody, EsError, EsRequest, EsResponse, Method};
 use serde_json::Value;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ReqwestEsBackend {
     client: reqwest::Client,
     base_url: String,
     user: String,
     password: String,
+}
+
+impl fmt::Debug for ReqwestEsBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReqwestEsBackend")
+            .field("base_url", &self.base_url)
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl ReqwestEsBackend {
@@ -41,6 +52,8 @@ impl ReqwestEsBackend {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(!verify_certs)
             .build()
             .map_err(|e| format!("failed to build ES HTTP client: {e}"))?;
@@ -132,6 +145,8 @@ impl ReqwestEmbeddingTransport {
         let client = reqwest::Client::builder()
             .connect_timeout(EMBED_CONNECT_TIMEOUT)
             .timeout(EMBED_READ_TIMEOUT)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("failed to build embedding HTTP client: {e}"))?;
         Ok(Self { client })
@@ -181,5 +196,26 @@ fn push_percent_encoded(out: &mut String, input: &str) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn es_backend_debug_redacts_password() {
+        let es = ReqwestEsBackend {
+            client: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:9200".into(),
+            user: "elastic".into(),
+            password: "super-secret-es-password".into(),
+        };
+        let dbg = format!("{es:?}");
+        assert!(
+            !dbg.contains("super-secret-es-password"),
+            "password leaked: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

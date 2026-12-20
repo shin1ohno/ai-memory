@@ -13,11 +13,12 @@ use mcp_adapter::{
     ToolCallContext, ToolExecError,
 };
 use memory_core::es::{
-    BackendError, EsConfig, IngestPlan, append_episode, browse, content_hash, get_with_chain,
-    ingest_chunks, plan_ingest, recall, remember_fact, revise, stats, supersede, uuid4_hex,
+    BackendError, EsConfig, IngestPlan, append_episode, browse, bump_use_counts, content_hash,
+    get_with_chain, ingest_chunks, plan_ingest, recall, remember_fact, revise, stats, supersede,
 };
 use memory_core::identity::build_provenance;
 use memory_core::rerank::ClaudeClient;
+use memory_core::scoring::{format_iso_utc, now_unix_secs};
 use memory_core::{Embedder, EsBackend};
 use serde_json::{Map, Value, json};
 use telemetry::Metrics;
@@ -122,8 +123,11 @@ struct IngestJob {
     job_id: String,
     dataset: String,
     doc_key: String,
+    doc_id: String,
     status: String,
-    chunks: usize,
+    chunk_count: usize,
+    started_at: String,
+    finished_at: Option<String>,
     error: Option<String>,
 }
 
@@ -172,6 +176,131 @@ impl<E, M, C> ServerMcpBackend<E, M, C> {
     }
 }
 
+impl<E, M, C> ServerMcpBackend<E, M, C>
+where
+    E: EsBackend + 'static,
+    M: Embedder + 'static,
+    C: ClaudeClient + 'static,
+{
+    async fn run_ingest(
+        &self,
+        ctx: &ToolCallContext,
+        document: &str,
+        dataset: &str,
+        doc_key: Option<&str>,
+        tags: Option<&[String]>,
+        background: bool,
+    ) -> Result<Value, ToolExecError> {
+        let prov = provenance_to_map(build_provenance(
+            &ctx.identity,
+            &ctx.session_id,
+            SourceClass::ToolOutput,
+        ));
+
+        match plan_ingest(document, doc_key, background) {
+            IngestPlan::Empty => Ok(json!({
+                "doc_id": Value::Null,
+                "chunk_count": 0,
+            })),
+            IngestPlan::Inline {
+                doc_key,
+                new_doc_id,
+                chunks,
+            } => {
+                let count = ingest_chunks(
+                    self.es.as_ref(),
+                    self.embedder.as_ref(),
+                    self.claude_ref(),
+                    &self.es_config,
+                    &chunks,
+                    dataset,
+                    &doc_key,
+                    &new_doc_id,
+                    prov,
+                    None,
+                    tags,
+                )
+                .await
+                .map_err(map_backend_error)?;
+                Ok(json!({
+                    "doc_id": new_doc_id,
+                    "chunk_count": count,
+                }))
+            }
+            IngestPlan::Background {
+                job_id,
+                doc_key,
+                new_doc_id,
+                chunks,
+            } => {
+                let chunk_count = chunks.len();
+                let started_at = format_iso_utc(now_unix_secs() as i64);
+                {
+                    let mut jobs = self.jobs.lock().unwrap();
+                    jobs.insert(
+                        job_id.clone(),
+                        IngestJob {
+                            job_id: job_id.clone(),
+                            dataset: dataset.to_owned(),
+                            doc_key: doc_key.clone(),
+                            doc_id: new_doc_id.clone(),
+                            status: "running".to_owned(),
+                            chunk_count,
+                            started_at,
+                            finished_at: None,
+                            error: None,
+                        },
+                    );
+                }
+                let es = Arc::clone(&self.es);
+                let embedder = Arc::clone(&self.embedder);
+                let claude = self.claude.clone();
+                let es_config = self.es_config.clone();
+                let jobs = Arc::clone(&self.jobs);
+                let dataset_bg = dataset.to_owned();
+                let doc_key_bg = doc_key.clone();
+                let new_doc_id_bg = new_doc_id.clone();
+                let tags_bg = tags.map(ToOwned::to_owned);
+                let job_id_bg = job_id.clone();
+
+                tokio::spawn(async move {
+                    let res = ingest_chunks(
+                        es.as_ref(),
+                        embedder.as_ref(),
+                        claude.as_deref(),
+                        &es_config,
+                        &chunks,
+                        &dataset_bg,
+                        &doc_key_bg,
+                        &new_doc_id_bg,
+                        prov,
+                        None,
+                        tags_bg.as_deref(),
+                    )
+                    .await;
+                    let finished_at = format_iso_utc(now_unix_secs() as i64);
+                    let mut jobs = jobs.lock().unwrap();
+                    if let Some(job) = jobs.get_mut(&job_id_bg) {
+                        job.finished_at = Some(finished_at);
+                        match res {
+                            Ok(count) => {
+                                job.status = "done".to_owned();
+                                job.chunk_count = count;
+                            }
+                            Err(e) => {
+                                job.status = "error".to_owned();
+                                job.error = Some(e.to_string());
+                            }
+                        }
+                    }
+                });
+
+                Ok(json!({ "job_id": job_id }))
+            }
+        }
+    }
+}
+
 impl<E, M, C> McpBackend for ServerMcpBackend<E, M, C>
 where
     E: EsBackend + 'static,
@@ -199,6 +328,11 @@ where
         .map_err(map_backend_error)?;
         self.metrics
             .record_phase("recall", "total", start.elapsed());
+
+        if !self.shadow_readonly && !res.hits.is_empty() {
+            let top_ids: Vec<String> = res.hits.iter().take(3).map(|h| h.id.clone()).collect();
+            bump_use_counts(self.es.as_ref(), &self.es_config, &top_ids).await;
+        }
 
         let mut hits = Vec::with_capacity(res.hits.len());
         for h in res.hits {
@@ -288,35 +422,40 @@ where
                 Value::Object(obj)
             }
             "knowledge" => {
-                let prov = provenance_to_map(build_provenance(
-                    &ctx.identity,
-                    &ctx.session_id,
-                    SourceClass::ToolOutput,
-                ));
                 let doc_key = content_hash(&args.content);
-                let new_doc_id = uuid4_hex();
-                let chunks = [args.content.clone()];
-                ingest_chunks(
-                    self.es.as_ref(),
-                    self.embedder.as_ref(),
-                    self.claude_ref(),
-                    &self.es_config,
-                    &chunks,
-                    "notes",
-                    &doc_key,
-                    &new_doc_id,
-                    prov,
-                    None,
-                    args.tags.as_deref(),
-                )
-                .await
-                .map_err(map_backend_error)?;
-                json!({
-                    "action": "added",
-                    "id": new_doc_id,
-                    "routed_type": "knowledge",
-                    "reason": if reason.is_empty() { "explicit knowledge".to_owned() } else { reason },
-                })
+                let res = self
+                    .run_ingest(
+                        &ctx,
+                        &args.content,
+                        "notes",
+                        Some(&doc_key),
+                        args.tags.as_deref(),
+                        true,
+                    )
+                    .await?;
+                if let Some(job_id) = res.get("job_id").and_then(Value::as_str) {
+                    json!({
+                        "action": "added",
+                        "id": job_id,
+                        "job_id": job_id,
+                        "routed_type": "knowledge",
+                        "reason": if reason.is_empty() { "explicit knowledge".to_owned() } else { reason },
+                    })
+                } else if let Some(doc_id) = res.get("doc_id").and_then(Value::as_str) {
+                    json!({
+                        "action": "added",
+                        "id": doc_id,
+                        "routed_type": "knowledge",
+                        "reason": if reason.is_empty() { "explicit knowledge".to_owned() } else { reason },
+                    })
+                } else {
+                    json!({
+                        "action": "noop",
+                        "id": Value::Null,
+                        "routed_type": "knowledge",
+                        "reason": if reason.is_empty() { "explicit knowledge".to_owned() } else { reason },
+                    })
+                }
             }
             "episode" => {
                 let prov = provenance_to_map(build_provenance(
@@ -361,117 +500,17 @@ where
     async fn ingest(&self, ctx: ToolCallContext, args: IngestArgs) -> Result<Value, ToolExecError> {
         self.reject_if_shadow_readonly()?;
         let start = Instant::now();
-        let prov = provenance_to_map(build_provenance(
-            &ctx.identity,
-            &ctx.session_id,
-            SourceClass::ToolOutput,
-        ));
         let background = ctx.allowed_datasets.is_none();
-
-        let out = match plan_ingest(&args.document, args.doc_key.as_deref(), background) {
-            IngestPlan::Empty => json!({
-                "action": "noop",
-                "doc_id": Value::Null,
-                "chunks": 0,
-            }),
-            IngestPlan::Inline {
-                doc_key,
-                new_doc_id,
-                chunks,
-            } => {
-                let count = ingest_chunks(
-                    self.es.as_ref(),
-                    self.embedder.as_ref(),
-                    self.claude_ref(),
-                    &self.es_config,
-                    &chunks,
-                    &args.dataset,
-                    &doc_key,
-                    &new_doc_id,
-                    prov,
-                    None,
-                    args.tags.as_deref(),
-                )
-                .await
-                .map_err(map_backend_error)?;
-                json!({
-                    "action": "ingested",
-                    "doc_id": new_doc_id,
-                    "dataset": args.dataset,
-                    "doc_key": doc_key,
-                    "chunks": count,
-                })
-            }
-            IngestPlan::Background {
-                job_id,
-                doc_key,
-                new_doc_id,
-                chunks,
-            } => {
-                let chunk_count = chunks.len();
-                {
-                    let mut jobs = self.jobs.lock().unwrap();
-                    jobs.insert(
-                        job_id.clone(),
-                        IngestJob {
-                            job_id: job_id.clone(),
-                            dataset: args.dataset.clone(),
-                            doc_key: doc_key.clone(),
-                            status: "running".to_owned(),
-                            chunks: chunk_count,
-                            error: None,
-                        },
-                    );
-                }
-                let es = Arc::clone(&self.es);
-                let embedder = Arc::clone(&self.embedder);
-                let claude = self.claude.clone();
-                let es_config = self.es_config.clone();
-                let jobs = Arc::clone(&self.jobs);
-                let dataset = args.dataset.clone();
-                let doc_key_bg = doc_key.clone();
-                let new_doc_id_bg = new_doc_id.clone();
-                let tags = args.tags.clone();
-                let job_id_bg = job_id.clone();
-
-                tokio::spawn(async move {
-                    let res = ingest_chunks(
-                        es.as_ref(),
-                        embedder.as_ref(),
-                        claude.as_deref(),
-                        &es_config,
-                        &chunks,
-                        &dataset,
-                        &doc_key_bg,
-                        &new_doc_id_bg,
-                        prov,
-                        None,
-                        tags.as_deref(),
-                    )
-                    .await;
-                    let mut jobs = jobs.lock().unwrap();
-                    if let Some(job) = jobs.get_mut(&job_id_bg) {
-                        match res {
-                            Ok(_) => job.status = "done".to_owned(),
-                            Err(e) => {
-                                job.status = "failed".to_owned();
-                                job.error = Some(e.to_string());
-                            }
-                        }
-                    }
-                });
-
-                json!({
-                    "action": "queued",
-                    "job_id": job_id,
-                    "doc_id": new_doc_id,
-                    "dataset": args.dataset,
-                    "doc_key": doc_key,
-                    "chunks": chunk_count,
-                })
-            }
-        };
-
+        let out = self
+            .run_ingest(
+                &ctx,
+                &args.document,
+                &args.dataset,
+                args.doc_key.as_deref(),
+                args.tags.as_deref(),
+                background,
+            )
+            .await?;
         self.metrics
             .record_phase("ingest", "total", start.elapsed());
         Ok(out)
@@ -576,14 +615,21 @@ where
             let jobs = self.jobs.lock().unwrap();
             jobs.values()
                 .map(|j| {
-                    json!({
-                        "job_id": j.job_id,
-                        "dataset": j.dataset,
-                        "doc_key": j.doc_key,
-                        "status": j.status,
-                        "chunks": j.chunks,
-                        "error": j.error,
-                    })
+                    let mut m = Map::new();
+                    m.insert("job_id".into(), json!(j.job_id));
+                    m.insert("dataset".into(), json!(j.dataset));
+                    m.insert("doc_key".into(), json!(j.doc_key));
+                    m.insert("doc_id".into(), json!(j.doc_id));
+                    m.insert("status".into(), json!(j.status));
+                    m.insert("chunk_count".into(), json!(j.chunk_count));
+                    m.insert("started_at".into(), json!(j.started_at));
+                    if let Some(fin) = &j.finished_at {
+                        m.insert("finished_at".into(), json!(fin));
+                    }
+                    if let Some(err) = &j.error {
+                        m.insert("error".into(), json!(err));
+                    }
+                    Value::Object(m)
                 })
                 .collect()
         };
@@ -624,6 +670,246 @@ mod tests {
         ) -> Result<Vec<Vec<f32>>, memory_core::EmbedError> {
             Ok(inputs.iter().map(|_| vec![0.0; 4]).collect())
         }
+    }
+
+    #[tokio::test]
+    async fn recall_bumps_top_3_use_counts_unless_shadow_readonly() {
+        struct RecordingEs(Mutex<Vec<String>>);
+        impl EsBackend for RecordingEs {
+            async fn call(
+                &self,
+                request: memory_core::EsRequest,
+            ) -> Result<EsResponse, memory_core::EsError> {
+                self.0.lock().unwrap().push(request.path.clone());
+                if request.path.ends_with("/_search") {
+                    let hits: Vec<Value> = (1..=5)
+                        .map(|i| {
+                            json!({
+                                "_id": format!("doc-{i}"),
+                                "_score": 10.0 - i as f64,
+                                "_source": {
+                                    "doc_id": format!("doc-{i}"),
+                                    "content": format!("tea {i}"),
+                                    "memory_type": "fact",
+                                    "tags": [],
+                                    "provenance": {"agent": "alice", "session_id": "s1", "source_class": "user-stated", "written_at": "2026-12-20T00:00:00Z"}
+                                }
+                            })
+                        })
+                        .collect();
+                    Ok(EsResponse {
+                        status: 200,
+                        body: json!({"hits": {"hits": hits}}),
+                    })
+                } else {
+                    Ok(EsResponse {
+                        status: 200,
+                        body: json!({}),
+                    })
+                }
+            }
+        }
+
+        let ctx = ToolCallContext {
+            identity: memory_core::identity::Identity {
+                sub: "alice".into(),
+                client_id: "claude".into(),
+                grant: "authorization_code".into(),
+                agent: "alice".into(),
+            },
+            session_id: "s1".into(),
+            allowed_datasets: None,
+        };
+
+        let es_rw = Arc::new(RecordingEs(Mutex::new(Vec::new())));
+        let rw = ServerMcpBackend::new(
+            Arc::clone(&es_rw),
+            Arc::new(DummyEmbedder),
+            None::<Arc<crate::claude::ReqwestClaudeClient>>,
+            EsConfig::default(),
+            false,
+            Arc::new(Metrics::with_path(telemetry::Component::Mcp, None)),
+        );
+        let _ = rw
+            .recall(
+                ctx.clone(),
+                RecallArgs {
+                    query: "tea".into(),
+                    memory_type: None,
+                    top_k: 5,
+                    filters: None,
+                    include_auto: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            es_rw
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with("/_update_by_query")),
+            "expected bump_use_counts _update_by_query call"
+        );
+
+        let es_ro = Arc::new(RecordingEs(Mutex::new(Vec::new())));
+        let ro = ServerMcpBackend::new(
+            Arc::clone(&es_ro),
+            Arc::new(DummyEmbedder),
+            None::<Arc<crate::claude::ReqwestClaudeClient>>,
+            EsConfig::default(),
+            true,
+            Arc::new(Metrics::with_path(telemetry::Component::Mcp, None)),
+        );
+        let _ = ro
+            .recall(
+                ctx,
+                RecallArgs {
+                    query: "tea".into(),
+                    memory_type: None,
+                    top_k: 5,
+                    filters: None,
+                    include_auto: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !es_ro
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with("/_update_by_query")),
+            "shadow_readonly must skip bump_use_counts"
+        );
+    }
+
+    #[tokio::test]
+    async fn remember_knowledge_uses_plan_ingest_and_empty_is_noop() {
+        let backend = ServerMcpBackend::new(
+            Arc::new(DummyEs),
+            Arc::new(DummyEmbedder),
+            None::<Arc<crate::claude::ReqwestClaudeClient>>,
+            EsConfig::default(),
+            false,
+            Arc::new(Metrics::with_path(telemetry::Component::Mcp, None)),
+        );
+        let ctx = ToolCallContext {
+            identity: memory_core::identity::Identity {
+                sub: "alice".into(),
+                client_id: "claude".into(),
+                grant: "authorization_code".into(),
+                agent: "alice".into(),
+            },
+            session_id: "s1".into(),
+            allowed_datasets: None,
+        };
+        let empty = backend
+            .remember(
+                ctx.clone(),
+                RememberArgs {
+                    content: "   ".into(),
+                    memory_type: "knowledge".into(),
+                    tags: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty["action"], "noop");
+
+        // >40 chunks routes through background plan_ingest and returns job_id.
+        let big = "word ".repeat(30_000);
+        let bg = backend
+            .remember(
+                ctx,
+                RememberArgs {
+                    content: big,
+                    memory_type: "knowledge".into(),
+                    tags: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            bg.get("job_id").is_some(),
+            "expected background job_id, got {bg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_returns_chunk_count_and_records_job_fields() {
+        let backend = ServerMcpBackend::new(
+            Arc::new(DummyEs),
+            Arc::new(DummyEmbedder),
+            None::<Arc<crate::claude::ReqwestClaudeClient>>,
+            EsConfig::default(),
+            false,
+            Arc::new(Metrics::with_path(telemetry::Component::Mcp, None)),
+        );
+        let ctx = ToolCallContext {
+            identity: memory_core::identity::Identity {
+                sub: "alice".into(),
+                client_id: "claude".into(),
+                grant: "authorization_code".into(),
+                agent: "alice".into(),
+            },
+            session_id: "s1".into(),
+            allowed_datasets: None,
+        };
+        let empty = backend
+            .ingest(
+                ctx.clone(),
+                IngestArgs {
+                    document: "".into(),
+                    dataset: "notes".into(),
+                    doc_key: None,
+                    tags: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty["chunk_count"], 0);
+        assert_eq!(empty["doc_id"], Value::Null);
+
+        let inline = backend
+            .ingest(
+                ctx.clone(),
+                IngestArgs {
+                    document: "hello world".into(),
+                    dataset: "notes".into(),
+                    doc_key: Some("k1".into()),
+                    tags: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(inline["chunk_count"], 1);
+        assert!(inline["doc_id"].is_string());
+
+        let big = "word ".repeat(30_000);
+        let queued = backend
+            .ingest(
+                ctx.clone(),
+                IngestArgs {
+                    document: big,
+                    dataset: "notes".into(),
+                    doc_key: None,
+                    tags: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(queued["job_id"].is_string());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let st = backend.memory_stats(ctx).await.unwrap();
+        let jobs = st["ingest_jobs"].as_array().unwrap();
+        assert!(!jobs.is_empty());
+        let j = &jobs[0];
+        assert!(j.get("chunk_count").is_some());
+        assert!(j.get("doc_id").is_some());
+        assert!(j.get("started_at").is_some());
     }
 
     #[tokio::test]

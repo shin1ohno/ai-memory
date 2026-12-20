@@ -63,16 +63,25 @@ impl McpAdapterConfig {
     }
 }
 
-/// Handle for shutting down background session-reaping tasks cleanly.
+/// Handle for shutting down background session-reaping tasks and `rmcp` cleanly.
 #[derive(Clone)]
 pub struct McpShutdownHandle {
     cancel_tx: watch::Sender<bool>,
+    cancel_rmcp: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl McpShutdownHandle {
     pub fn shutdown(&self) {
         let _ = self.cancel_tx.send(true);
+        (self.cancel_rmcp)();
     }
+}
+
+fn build_session_manager() -> LocalSessionManager {
+    let mut mgr = LocalSessionManager::default();
+    // Disable rmcp's 300 s keep-alive so SessionTracker enforces the 1800 s C-MCP-10 contract.
+    mgr.session_config.keep_alive = None;
+    mgr
 }
 
 /// Construct the stateful Streamable HTTP service (`C-MCP-1`..`C-MCP-3`, `C-MCP-9`, `C-MCP-10`),
@@ -107,7 +116,7 @@ where
         >,
 {
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let session_manager = Arc::new(LocalSessionManager::default());
+    let session_manager = Arc::new(build_session_manager());
     let tracker = Arc::new(SessionTracker::new(
         config.max_sessions,
         config.idle_timeout,
@@ -118,8 +127,10 @@ where
         cancel_rx,
     );
 
-    let mut http_config = StreamableHttpServerConfig::default().disable_allowed_hosts();
+    let mut http_config = StreamableHttpServerConfig::default();
     http_config.legacy_session_mode = true;
+    http_config.sse_keep_alive = None;
+    let rmcp_cancel = http_config.cancellation_token.clone();
 
     let inner = StreamableHttpService::new(
         move || {
@@ -135,5 +146,20 @@ where
     );
 
     let service = SessionLimitService::new(inner, tracker, bridge);
-    (service, McpShutdownHandle { cancel_tx })
+    let shutdown = McpShutdownHandle {
+        cancel_tx,
+        cancel_rmcp: Arc::new(move || rmcp_cancel.cancel()),
+    };
+    (service, shutdown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_session_manager_disables_300s_keep_alive() {
+        let mgr = build_session_manager();
+        assert_eq!(mgr.session_config.keep_alive, None);
+    }
 }

@@ -24,6 +24,8 @@ impl ReqwestClaudeClient {
     pub fn from_env() -> Result<Self, ClaudeError> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| ClaudeError("failed to build HTTP client".to_owned()))?;
         Ok(Self {

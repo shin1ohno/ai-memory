@@ -97,10 +97,15 @@ fn run_check_supersede() -> ExitCode {
     }
 }
 
-fn env_switch(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-        .unwrap_or(false)
+fn parse_shadow_readonly(raw: Option<&str>) -> Result<bool, String> {
+    match raw {
+        None => Ok(false),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" => Ok(false),
+            "1" | "true" => Ok(true),
+            _ => Err(format!("invalid SHADOW_READONLY value: {v:?}")),
+        },
+    }
 }
 
 #[tokio::main]
@@ -151,15 +156,25 @@ async fn main() -> ExitCode {
         }
     };
 
+    let shadow_readonly =
+        match parse_shadow_readonly(std::env::var("SHADOW_READONLY").ok().as_deref()) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("startup error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
     let es_config = EsConfig::from_env();
-    if let Err(err) = ensure_indices(
-        es.as_ref(),
-        &es_config,
-        10,
-        Duration::from_secs(3),
-        tokio::time::sleep,
-    )
-    .await
+    if !shadow_readonly
+        && let Err(err) = ensure_indices(
+            es.as_ref(),
+            &es_config,
+            10,
+            Duration::from_secs(3),
+            tokio::time::sleep,
+        )
+        .await
     {
         eprintln!("startup error ensuring ES indices: {err}");
         return ExitCode::FAILURE;
@@ -173,7 +188,6 @@ async fn main() -> ExitCode {
     check_client_policy(&mut policy_state, &TOOL_NAMES);
     let policy = Arc::new(policy_state);
 
-    let shadow_readonly = env_switch("SHADOW_READONLY");
     let metrics = Arc::new(Metrics::from_env(Component::Mcp));
     let mcp_config = McpAdapterConfig::from_env();
 
@@ -247,5 +261,21 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_readonly_rejects_unrecognised_values() {
+        assert_eq!(parse_shadow_readonly(None), Ok(false));
+        assert_eq!(parse_shadow_readonly(Some("")), Ok(false));
+        assert_eq!(parse_shadow_readonly(Some("0")), Ok(false));
+        assert_eq!(parse_shadow_readonly(Some("false")), Ok(false));
+        assert_eq!(parse_shadow_readonly(Some("1")), Ok(true));
+        assert_eq!(parse_shadow_readonly(Some(" TRUE ")), Ok(true));
+        assert!(parse_shadow_readonly(Some("maybe")).is_err());
     }
 }
