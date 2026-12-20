@@ -204,8 +204,19 @@ pub mod http {
 
     impl ProtectedResourceMetadata {
         pub fn new(issuer: &str, path_prefix: &str) -> Self {
+            Self::with_resource_id(issuer, path_prefix, "")
+        }
+
+        /// C-HTTP-3: build metadata with an optional `RESOURCE_ID` override.
+        pub fn with_resource_id(
+            issuer: &str,
+            path_prefix: &str,
+            resource_id_override: &str,
+        ) -> Self {
+            let (resource, _) =
+                resolve_resource_urls(issuer, path_prefix, resource_id_override, "");
             ProtectedResourceMetadata {
-                resource: resource_id(issuer, path_prefix),
+                resource,
                 authorization_servers: vec![issuer.to_owned()],
                 scopes_supported: ["mcp:read", "mcp:write", "mcp:admin"]
                     .map(String::from)
@@ -220,14 +231,49 @@ pub mod http {
         format!("{issuer}{path_prefix}")
     }
 
-    /// C-HTTP-4: the `WWW-Authenticate` value of a 401.
-    pub fn www_authenticate(resource_id: &str, invalid_token: bool) -> String {
-        let meta = format!("{resource_id}/.well-known/oauth-protected-resource");
-        if invalid_token {
-            format!("Bearer error=\"invalid_token\", resource_metadata=\"{meta}\"")
+    /// C-HTTP-3, C-HTTP-4: resolve `(RESOURCE_ID, RESOURCE_METADATA_URL)`.
+    ///
+    /// Whitespace-trimmed non-empty overrides win; otherwise both fall back to values
+    /// derived from `OIDC_ISSUER + PATH_PREFIX`. Notably, `RESOURCE_METADATA_URL` does not
+    /// follow an overridden `RESOURCE_ID`.
+    pub fn resolve_resource_urls(
+        issuer: &str,
+        path_prefix: &str,
+        resource_id_override: &str,
+        metadata_url_override: &str,
+    ) -> (String, String) {
+        let metadata_base = resource_id(issuer, path_prefix);
+        let trimmed_resource = resource_id_override.trim();
+        let resolved_resource = if trimmed_resource.is_empty() {
+            metadata_base.clone()
         } else {
-            format!("Bearer resource_metadata=\"{meta}\"")
+            trimmed_resource.to_owned()
+        };
+        let trimmed_metadata = metadata_url_override.trim();
+        let resolved_metadata = if trimmed_metadata.is_empty() {
+            format!("{metadata_base}{PROTECTED_RESOURCE_PATH}")
+        } else {
+            trimmed_metadata.to_owned()
+        };
+        (resolved_resource, resolved_metadata)
+    }
+
+    /// C-HTTP-4: the `WWW-Authenticate` value of a 401 for an explicit `RESOURCE_METADATA_URL`.
+    pub fn www_authenticate_with_metadata(metadata_url: &str, invalid_token: bool) -> String {
+        if invalid_token {
+            format!("Bearer error=\"invalid_token\", resource_metadata=\"{metadata_url}\"")
+        } else {
+            format!("Bearer resource_metadata=\"{metadata_url}\"")
         }
+    }
+
+    /// C-HTTP-4: the `WWW-Authenticate` value of a 401, assuming the default metadata URL
+    /// derived from `resource_id` (`OIDC_ISSUER + PATH_PREFIX`). Use
+    /// [`www_authenticate_with_metadata`] with [`resolve_resource_urls`] when `RESOURCE_ID`
+    /// or `RESOURCE_METADATA_URL` may be overridden.
+    pub fn www_authenticate(resource_id: &str, invalid_token: bool) -> String {
+        let meta = format!("{resource_id}{PROTECTED_RESOURCE_PATH}");
+        www_authenticate_with_metadata(&meta, invalid_token)
     }
 
     /// C-HTTP-5.
@@ -691,6 +737,71 @@ mod tests {
         assert_eq!(
             http::www_authenticate(&m.resource, true),
             "Bearer error=\"invalid_token\", resource_metadata=\"https://issuer.example.test/memory/.well-known/oauth-protected-resource\""
+        );
+    }
+
+    #[test]
+    fn resolve_resource_urls_and_overrides() {
+        // Fallback without overrides (with and without PATH_PREFIX).
+        assert_eq!(
+            http::resolve_resource_urls("https://mcp.ohno.be", "/memory", "", ""),
+            (
+                "https://mcp.ohno.be/memory".to_owned(),
+                "https://mcp.ohno.be/memory/.well-known/oauth-protected-resource".to_owned(),
+            )
+        );
+        assert_eq!(
+            http::resolve_resource_urls("https://mcp.ohno.be", "", "   ", "  "),
+            (
+                "https://mcp.ohno.be".to_owned(),
+                "https://mcp.ohno.be/.well-known/oauth-protected-resource".to_owned(),
+            )
+        );
+
+        // Production configuration (#40 / #51): RESOURCE_ID is overridden to the MCP endpoint,
+        // while RESOURCE_METADATA_URL remains on OIDC_ISSUER + PATH_PREFIX.
+        let (res_id, meta_url) = http::resolve_resource_urls(
+            "https://mcp.ohno.be",
+            "/memory",
+            "  https://mcp.ohno.be/memory/mcp  ",
+            "",
+        );
+        assert_eq!(res_id, "https://mcp.ohno.be/memory/mcp");
+        assert_eq!(
+            meta_url,
+            "https://mcp.ohno.be/memory/.well-known/oauth-protected-resource"
+        );
+
+        let prod_meta = http::ProtectedResourceMetadata::with_resource_id(
+            "https://mcp.ohno.be",
+            "/memory",
+            "https://mcp.ohno.be/memory/mcp",
+        );
+        assert_eq!(prod_meta.resource, "https://mcp.ohno.be/memory/mcp");
+        assert_eq!(
+            prod_meta.authorization_servers,
+            vec!["https://mcp.ohno.be".to_owned()]
+        );
+
+        assert_eq!(
+            http::www_authenticate_with_metadata(&meta_url, false),
+            "Bearer resource_metadata=\"https://mcp.ohno.be/memory/.well-known/oauth-protected-resource\""
+        );
+        assert_eq!(
+            http::www_authenticate_with_metadata(&meta_url, true),
+            "Bearer error=\"invalid_token\", resource_metadata=\"https://mcp.ohno.be/memory/.well-known/oauth-protected-resource\""
+        );
+
+        // Explicit RESOURCE_METADATA_URL override.
+        let (_, custom_meta) = http::resolve_resource_urls(
+            "https://mcp.ohno.be",
+            "/memory",
+            "https://mcp.ohno.be/memory/mcp",
+            "  https://auth.example.test/.well-known/oauth-protected-resource  ",
+        );
+        assert_eq!(
+            custom_meta,
+            "https://auth.example.test/.well-known/oauth-protected-resource"
         );
     }
 }
