@@ -30,7 +30,7 @@ mcp-adapter = { package = "ai-memory-mcp-adapter", version = "0.1.0", path = "cr
 sessions = { package = "ai-memory-sessions", version = "0.1.0", path = "crates/sessions" }
 # W1
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # W3: auth-proxy and telemetry
 axum = "0.8.9"
 hyper = "1.12.0"
