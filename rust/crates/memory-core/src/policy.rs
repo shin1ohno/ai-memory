@@ -13,7 +13,7 @@ use contracts::mcp::{DATASET_SCOPED_TOOLS, POLICY_DENIED_MESSAGE, RESTRICTED_ING
 use regex::Regex;
 use serde_json::Value;
 
-use crate::identity::{Identity, audit_policy_deny, audit_token, format_audit_policy_deny};
+use crate::identity::{Identity, audit_policy_deny, audit_token};
 
 pub const CLIENT_POLICY_ENV: &str = "CLIENT_POLICY";
 pub const SESSION_SCOPE_POLICY_ENV: &str = "SESSION_SCOPE_POLICY";
@@ -640,6 +640,7 @@ pub fn session_scope_policy_lines(policy: &SessionScopePolicy) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::format_audit_policy_deny;
     use serde_json::json;
 
     const PRODUCTION_POLICY: &str = "memory-keeper=;monitoring-prober=;memory-mirror=ingest,forget@file-memory;session-search-pro-dev=;session-search-mini=;session-search-neo=";
