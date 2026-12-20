@@ -85,6 +85,26 @@ mcp = PolicyFastMCP(
 )
 
 
+class _PolicyDeniedError(Exception):
+    """Sentinel so FastMCP Tool.run does not prefix policy_denied refusals."""
+
+
+if hasattr(mcp, "_tool_manager"):
+    _orig_tool_manager_call = mcp._tool_manager.call_tool
+
+    async def _unwrap_policy_denied_call_tool(name, arguments, context=None, convert_result=False):
+        try:
+            return await _orig_tool_manager_call(
+                name, arguments, context=context, convert_result=convert_result
+            )
+        except ToolError as exc:
+            if isinstance(exc.__cause__, _PolicyDeniedError):
+                raise ToolError(str(exc.__cause__)) from None
+            raise
+
+    mcp._tool_manager.call_tool = _unwrap_policy_denied_call_tool
+
+
 
 def _ann(**kw):
     return ToolAnnotations(**kw) if ToolAnnotations is not None else None
@@ -299,6 +319,8 @@ async def forget(id: str | None = None, dataset: str | None = None,
                                   grant=ident["grant"], agent=ident["agent"],
                                   allowed_datasets=identity.allowed_datasets(ident))
     except be.AuthzError as exc:
+        if str(exc) == identity.POLICY_DENIED_MESSAGE:
+            raise _PolicyDeniedError(str(exc)) from exc
         raise ToolError(str(exc))
 
 
