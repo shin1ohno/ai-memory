@@ -61,7 +61,8 @@ impl CodexIndex for DefaultCodexIndex {
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
         });
-        self.state.insert("next_ordinal".into(), json!(ordinal + 1));
+        self.state
+            .insert("next_ordinal".into(), json!(ordinal.saturating_add(1)));
 
         let kind = rec.get("type").and_then(Value::as_str);
         let payload = rec.get("payload");
@@ -117,6 +118,65 @@ impl CodexIndex for DefaultCodexIndex {
     }
 }
 
+fn format_py_number(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        return i.to_string();
+    }
+    if let Some(u) = n.as_u64() {
+        return u.to_string();
+    }
+    let Some(f) = n.as_f64() else {
+        return n.to_string();
+    };
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0.0".to_owned()
+        } else {
+            "0.0".to_owned()
+        };
+    }
+    let abs = f.abs();
+    if (1e-4..1e16).contains(&abs) {
+        let mut s = f.to_string();
+        if !s.contains('.') {
+            s.push_str(".0");
+        }
+        return s;
+    }
+    // Scientific notation matching Python float repr: e+XX / e-XX (at least 2 digits)
+    let sign = if f.is_sign_negative() { "-" } else { "" };
+    let abs_s = abs.to_string();
+    let (digits, exp): (String, i32) = if let Some((mant, exp_s)) = abs_s.split_once('e') {
+        let e: i32 = exp_s.parse().unwrap_or(0);
+        let dot_pos = mant.find('.').unwrap_or(mant.len());
+        let d: String = mant.chars().filter(|c| *c != '.').collect();
+        let trimmed = d.trim_end_matches('0').to_owned();
+        (trimmed, e + dot_pos as i32 - 1)
+    } else if let Some(frac) = abs_s.strip_prefix("0.") {
+        let zeros = frac.bytes().take_while(|b| *b == b'0').count();
+        let rest = frac[zeros..].trim_end_matches('0').to_owned();
+        (rest, -(zeros as i32 + 1))
+    } else {
+        let (int_p, frac_p) = abs_s.split_once('.').unwrap_or((&abs_s, ""));
+        let exp = int_p.len() as i32 - 1;
+        let combined = format!("{int_p}{frac_p}");
+        (combined.trim_end_matches('0').to_owned(), exp)
+    };
+    let mut chars = digits.chars();
+    let first = chars.next().unwrap_or('0');
+    let rest: String = chars.collect();
+    let exp_str = if exp >= 0 {
+        format!("+{exp:02}")
+    } else {
+        format!("-{:02}", -exp)
+    };
+    if rest.is_empty() {
+        format!("{sign}{first}e{exp_str}")
+    } else {
+        format!("{sign}{first}.{rest}e{exp_str}")
+    }
+}
+
 /// Format JSON with Python's default separators (`", "` and `": "`).
 /// When `sort_keys` is true, object keys are sorted explicitly so the output
 /// matches Python's `sort_keys=True` even when `serde_json/preserve_order` is enabled.
@@ -124,7 +184,7 @@ fn python_json_dumps(v: &Value, sort_keys: bool) -> String {
     match v {
         Value::Null => "null".to_owned(),
         Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => format_py_number(n),
         Value::String(s) => serde_json::to_string(s).unwrap(),
         Value::Array(arr) => {
             let mut out = String::from("[");
@@ -446,5 +506,35 @@ mod tests {
             }
         }
         assert_eq!(checked, 154);
+    }
+
+    #[test]
+    fn uid_hash_matches_python_with_unsorted_non_ascii_and_floats() {
+        let norm = DefaultCodexNormalizer::new();
+        let rec: Value = serde_json::from_str(
+            r#"{
+                "type": "response_item",
+                "timestamp": "2026-10-25T00:00:01Z",
+                "payload": {
+                    "type": "function_call",
+                    "name": "tool_x",
+                    "arguments": {"z_日本語": 1e-5, "a": -0.0, "b": 1.2345678901234567}
+                }
+            }"#,
+        )
+        .unwrap();
+        let out = norm.normalize(&rec, 7, Some("codex-cli"), Some("/work"));
+        assert_eq!(
+            out["uuid"],
+            "codex-287400f374db0b599407fc2d5ed8958dee55e6eff10953a67c043701d6b09efe"
+        );
+        assert_eq!(
+            out["message"]["content"][0]["input"]["command"],
+            r#"{"z_日本語": 1e-05, "a": -0.0, "b": 1.2345678901234567}"#
+        );
+
+        let mut idx = norm.new_index("sid", None);
+        assert!(idx.accept(&json!({"type": "response_item", "ordinal": i64::MAX})));
+        assert_eq!(idx.state()["next_ordinal"], i64::MAX);
     }
 }

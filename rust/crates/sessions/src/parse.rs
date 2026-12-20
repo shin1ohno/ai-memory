@@ -49,7 +49,10 @@ static AGY_UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static AGY_TIMESTAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\z").unwrap()
+    Regex::new(
+        r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})\z",
+    )
+    .unwrap()
 });
 
 static ENCODE_CWD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^A-Za-z0-9-]").unwrap());
@@ -908,6 +911,7 @@ impl<C: CodexNormalizer> Parser for DefaultParser<C> {
             let ts = rec_map
                 .get("timestamp")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             if let Some(ref ts_str) = ts {
                 if delta.started_at.as_ref().is_none_or(|s| ts_str < s) {
@@ -921,6 +925,7 @@ impl<C: CodexNormalizer> Parser for DefaultParser<C> {
             let cwd = rec_map
                 .get("cwd")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             if let Some(ref c) = cwd
                 && delta.first_cwd.is_none()
@@ -1476,5 +1481,56 @@ mod tests {
                 .collect();
             assert_eq!(texts, vec!["child question"], "cut={cut}");
         }
+    }
+
+    #[test]
+    fn fullwidth_digit_timestamp_rejected_without_panic() {
+        let p = DefaultParser::new();
+        let rows = [json!({
+            "type": "agy-session",
+            "format": "agy-text/1",
+            "uuid": SID,
+            "timestamp": "２０２６-１１-２９T０９:００:００Z",
+            "cwd": CWD,
+            "cwd_candidates": [CWD],
+            "entrypoint": "agy-unknown"
+        })
+        .to_string()];
+        assert_eq!(
+            p.validate_agy_segment(&rows, SID, 0, None, -1).unwrap_err(),
+            AgyValidationError { lines: vec![0] }
+        );
+    }
+
+    #[test]
+    fn empty_timestamp_and_cwd_do_not_block_later_values() {
+        let p = DefaultParser::new();
+        let lines = [
+            json!({"type": "user", "uuid": "u1", "timestamp": "", "cwd": "",
+                   "message": {"role": "user", "content": "one"}})
+            .to_string(),
+            json!({"type": "user", "uuid": "u2", "timestamp": "2026-10-01T10:00:00Z",
+                   "cwd": "/work/a", "message": {"role": "user", "content": "two"}})
+            .to_string(),
+        ];
+        let out = p.parse_lines(&ParseRequest {
+            session_key: SK,
+            kind: "main",
+            lines: &lines,
+            start_offset: 0,
+            host: "h",
+            session_id: SID,
+            agent_id: None,
+            known_entrypoint: None,
+            redact_version: "r1",
+            known_cwd: None,
+            source: Source::Claude,
+            codex_state: None,
+        });
+        assert_eq!(
+            out.delta.started_at.as_deref(),
+            Some("2026-10-01T10:00:00Z")
+        );
+        assert_eq!(out.delta.first_cwd.as_deref(), Some("/work/a"));
     }
 }

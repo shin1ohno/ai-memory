@@ -30,45 +30,52 @@ static TAGGED_RULES: LazyLock<Vec<(&'static str, Regex, bool)>> = LazyLock::new(
     vec![
         (
             "aws-key",
-            Regex::new(r"(?:AKIA|ASIA)[A-Z0-9]{16}").unwrap(),
+            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>(?:AKIA|ASIA)[A-Z0-9]{16})").unwrap(),
             true,
         ),
         (
             "github-token",
-            Regex::new(r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,}").unwrap(),
+            Regex::new(
+                r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})",
+            )
+            .unwrap(),
             true,
         ),
         (
             "anthropic-key",
-            Regex::new(r"sk-ant-[A-Za-z0-9_-]{20,}").unwrap(),
+            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>sk-ant-[A-Za-z0-9_-]{20,})").unwrap(),
             false,
         ),
         (
             "openai-key",
-            Regex::new(r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}").unwrap(),
+            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>sk-(?:proj-)?[A-Za-z0-9_-]{20,})")
+                .unwrap(),
             false,
         ),
         (
             "slack-token",
-            Regex::new(r"xox[abprs]-[A-Za-z0-9-]{10,}").unwrap(),
+            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>xox[abprs]-[A-Za-z0-9-]{10,})")
+                .unwrap(),
             false,
         ),
         (
             "google-api-key",
-            Regex::new(r"AIza[0-9A-Za-z_-]{35}").unwrap(),
+            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>AIza[0-9A-Za-z_-]{35})").unwrap(),
             true,
         ),
         (
             "gitlab-token",
-            Regex::new(r"glpat-[A-Za-z0-9_-]{20,}").unwrap(),
+            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>glpat-[A-Za-z0-9_-]{20,})").unwrap(),
             false,
         ),
     ]
 });
 
-// Hand-written negative lookbehind `(?<![A-Za-z0-9_-])`
 static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}").unwrap()
+    Regex::new(
+        r"(?:^|(?P<pre>[^A-Za-z0-9_-]))(?P<body>eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
+    )
+    .unwrap()
 });
 
 static PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -79,7 +86,7 @@ static PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(author[i\u{0130}\u{0131}]zat[i\u{0130}\u{0131}]on["']?[ \t]{0,16}[:=][ \t]{0,16}["']?bearer[ \t]+)([^\s\x1c-\x1f"']{16,})"#)
+    Regex::new(r#"(?i)(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>(?P<g1>author[i\u{0130}\u{0131}]zat[i\u{0130}\u{0131}]on["']?[ \t]{0,16}[:=][ \t]{0,16}["']?bearer[ \t]+)(?P<g2>[^\s\x1c-\x1f"']{16,}))"#)
         .unwrap()
 });
 
@@ -101,10 +108,9 @@ static CFG_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-// Hand-written negative lookbehind `(?<![A-Za-z0-9_.-])`
 static CFG_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"(?i)({CFG_KEY_PAT}["']?[ \t]{{0,16}}[:=][ \t]{{0,16}}["']?)([^\s\x1c-\x1f"'`,;&]+)"#
+        r#"(?i)(?:^|(?P<pre>[^A-Za-z0-9_.\-\u{{0130}}\u{{0131}}]))(?P<body>(?P<g1>{CFG_KEY_PAT}["']?[ \t]{{0,16}}[:=][ \t]{{0,16}}["']?)(?P<g2>[^\s\x1c-\x1f"'`,;&]+))"#
     ))
     .unwrap()
 });
@@ -127,25 +133,11 @@ impl R1Redactor {
 }
 
 #[inline]
-fn is_jwt_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
-}
-
-#[inline]
 fn is_url_scheme_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
             c,
             '+' | '.' | '-' | '\u{0130}' | '\u{0131}' | '\u{017f}' | '\u{212a}'
-        )
-}
-
-#[inline]
-fn is_cfg_key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-        || matches!(
-            c,
-            '_' | '.' | '-' | '\u{0130}' | '\u{0131}' | '\u{017f}' | '\u{212a}'
         )
 }
 
@@ -239,58 +231,37 @@ fn is_py_word_char(c: char) -> bool {
     }
 }
 
-fn check_py_word_boundaries(segment: &str, start: usize, end: usize, end_boundary: bool) -> bool {
-    let prev_word = segment[..start]
-        .chars()
-        .next_back()
-        .is_some_and(is_py_word_char);
-    let first_word = segment[start..end]
-        .chars()
-        .next()
-        .is_some_and(is_py_word_char);
-    if prev_word == first_word {
-        return false;
-    }
-    if end_boundary {
-        let last_word = segment[start..end]
-            .chars()
-            .next_back()
-            .is_some_and(is_py_word_char);
-        let next_word = segment[end..].chars().next().is_some_and(is_py_word_char);
-        if last_word == next_word {
-            return false;
-        }
-    }
-    true
-}
-
-fn apply_py_word_rule<F>(text: &str, regex: &Regex, end_boundary: bool, mut repl: F) -> String
+fn apply_prefixed_rule<F>(text: &str, regex: &Regex, end_boundary: bool, mut repl: F) -> String
 where
-    F: FnMut(&Captures<'_>, &mut String),
+    F: FnMut(&Captures<'_>, &str, &mut String) -> bool,
 {
     outside_placeholders(text, |segment, out| {
         let mut last = 0;
-        let mut search_pos = 0;
-        while search_pos <= segment.len() {
-            let Some(caps) = regex.captures_at(segment, search_pos) else {
-                break;
-            };
-            let m = caps.get(0).unwrap();
-            if !check_py_word_boundaries(segment, m.start(), m.end(), end_boundary) {
-                if m.start() >= segment.len() {
-                    break;
-                }
-                let ch_len = segment[m.start()..]
+        for caps in regex.captures_iter(segment) {
+            let full = caps.get(0).unwrap();
+            let body = caps.name("body").unwrap();
+            if end_boundary {
+                let last_word = body
+                    .as_str()
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_py_word_char);
+                let next_word = segment[body.end()..]
                     .chars()
                     .next()
-                    .map_or(1, char::len_utf8);
-                search_pos = m.start() + ch_len;
-                continue;
+                    .is_some_and(is_py_word_char);
+                if last_word == next_word {
+                    continue;
+                }
             }
-            out.push_str(&segment[last..m.start()]);
-            repl(&caps, out);
-            last = m.end();
-            search_pos = m.end();
+            out.push_str(&segment[last..full.start()]);
+            if let Some(pre) = caps.name("pre") {
+                out.push_str(pre.as_str());
+            }
+            if !repl(&caps, body.as_str(), out) {
+                out.push_str(body.as_str());
+            }
+            last = full.end();
         }
         out.push_str(&segment[last..]);
     })
@@ -382,30 +353,30 @@ fn one_pass(text: &str, key: &[u8], counts: &mut KindCounts) -> String {
     });
 
     for &(kind, ref regex, end_boundary) in TAGGED_RULES.iter() {
-        cur = apply_py_word_rule(&cur, regex, end_boundary, |caps, out| {
+        cur = apply_prefixed_rule(&cur, regex, end_boundary, |_, body, out| {
             bump(counts, kind);
-            let m = caps.get(0).unwrap().as_str();
             out.push_str("[REDACTED:");
             out.push_str(kind);
             out.push(':');
-            out.push_str(&hmac_tag(key, m));
+            out.push_str(&hmac_tag(key, body));
             out.push(']');
+            true
         });
     }
 
-    cur = apply_lookbehind_rule(&cur, &JWT_RE, is_jwt_char, |caps, out| {
+    cur = apply_prefixed_rule(&cur, &JWT_RE, false, |_, body, out| {
         bump(counts, "jwt");
-        let m = caps.get(0).unwrap().as_str();
         out.push_str("[REDACTED:jwt:");
-        out.push_str(&hmac_tag(key, m));
+        out.push_str(&hmac_tag(key, body));
         out.push(']');
         true
     });
 
-    cur = apply_py_word_rule(&cur, &BEARER_RE, false, |caps, out| {
+    cur = apply_prefixed_rule(&cur, &BEARER_RE, false, |caps, _, out| {
         bump(counts, "bearer");
-        out.push_str(caps.get(1).unwrap().as_str());
+        out.push_str(caps.name("g1").unwrap().as_str());
         out.push_str("[REDACTED:bearer]");
+        true
     });
 
     cur = apply_lookbehind_rule(&cur, &URL_CRED_RE, is_url_scheme_char, |caps, out| {
@@ -428,13 +399,13 @@ fn one_pass(text: &str, key: &[u8], counts: &mut KindCounts) -> String {
         out.push_str(caps.get(3).unwrap().as_str());
     });
 
-    cur = apply_lookbehind_rule(&cur, &CFG_KV_RE, is_cfg_key_char, |caps, out| {
-        let val = caps.get(2).unwrap().as_str();
+    cur = apply_prefixed_rule(&cur, &CFG_KV_RE, false, |caps, _, out| {
+        let val = caps.name("g2").unwrap().as_str();
         if !cfg_value_maskable(val) {
             return false;
         }
         bump(counts, "config-secret");
-        out.push_str(caps.get(1).unwrap().as_str());
+        out.push_str(caps.name("g1").unwrap().as_str());
         out.push_str("[REDACTED:config-secret]");
         true
     });
@@ -570,7 +541,7 @@ fn record_pass(
             }
             Value::Object(map) => {
                 let idx = containers.len();
-                containers.push(Container::Obj(Map::new()));
+                let mut obj_map = Map::new();
                 attaches.push(attach);
                 let mut keys_seen = std::collections::HashSet::with_capacity(map.len());
                 for (ok, ov) in map.iter() {
@@ -587,6 +558,7 @@ fn record_pass(
                         }
                     }
                     keys_seen.insert(nk.clone());
+                    obj_map.insert(nk.clone(), Value::Null);
                     stack.push(WalkNode::ObjField {
                         orig_key: ok,
                         val: ov,
@@ -594,6 +566,7 @@ fn record_pass(
                         new_key: nk,
                     });
                 }
+                containers.push(Container::Obj(obj_map));
                 continue;
             }
             Value::Array(arr) => {
@@ -615,8 +588,10 @@ fn record_pass(
         match attach {
             None => containers[0] = Container::Root(Some(produced)),
             Some(Attach::Obj(p, k)) => {
-                if let Container::Obj(ref mut m) = containers[p] {
-                    m.insert(k, produced);
+                if let Container::Obj(ref mut m) = containers[p]
+                    && let Some(slot) = m.get_mut(&k)
+                {
+                    *slot = produced;
                 }
             }
             Some(Attach::Arr(p, i)) => {
@@ -638,8 +613,10 @@ fn record_pass(
         match attaches[idx].take() {
             None => containers[0] = Container::Root(Some(val)),
             Some(Attach::Obj(p, k)) => {
-                if let Container::Obj(ref mut m) = containers[p] {
-                    m.insert(k, val);
+                if let Container::Obj(ref mut m) = containers[p]
+                    && let Some(slot) = m.get_mut(&k)
+                {
+                    *slot = val;
                 }
             }
             Some(Attach::Arr(p, i)) => {
@@ -803,16 +780,12 @@ mod tests {
         let key = HmacKey(key_bytes);
         let redactor = R1Redactor::new();
 
-        let preserves_order = serde_json::from_str::<Value>(r#"{"b":1,"a":2}"#)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .keys()
-            .next()
-            .map(String::as_str)
-            == Some("b");
-
         let mut checked = 0usize;
+        let mut mask_line_record = 0usize;
+        let mut mask_line_non_rfc_json = 0usize;
+        let mut mask_line_text = 0usize;
+        let mut mask_line_tombstone = 0usize;
+        let mut mask_line_skip = 0usize;
         let mut failures: Vec<String> = Vec::new();
         for (idx, line) in lines.enumerate() {
             if line.trim().is_empty() {
@@ -820,15 +793,6 @@ mod tests {
             }
             let row: Value = serde_json::from_str(line).unwrap();
             let id = row["id"].as_str().unwrap_or("?");
-            if !preserves_order
-                && matches!(
-                    id,
-                    "budget/secret-key-take/redact_record" | "budget/secret-key-take/detect_record"
-                )
-            {
-                checked += 1;
-                continue;
-            }
             let op = row["op"].as_str().unwrap();
             let input = expand_repeat(&row["input"]);
             let expect = expand_repeat(&row["expect"]);
@@ -892,18 +856,55 @@ mod tests {
                     checked += 1;
                 }
                 "mask_line" => {
-                    if let Some(s) = input.as_str()
-                        && !s.contains('\u{FFFD}')
-                        && let Ok(Value::Object(_)) = serde_json::from_str::<Value>(s)
-                        && expect["action"] == "send"
-                    {
-                        let rec: Value = serde_json::from_str(s).unwrap();
-                        let (out, _) = redactor.redact_record(&rec, &row_key, "r1").unwrap();
-                        let want_rec: Value =
-                            serde_json::from_str(expect["line"].as_str().unwrap()).unwrap();
-                        if out != want_rec {
-                            failures.push(format!("line {idx} ({id}) mask_line mismatch"));
+                    let hex = input["hex"].as_str().unwrap();
+                    let raw_bytes: Vec<u8> = (0..hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                        .collect();
+                    let route = expect["route"].as_str().unwrap();
+                    match route {
+                        "record" => {
+                            let s = std::str::from_utf8(&raw_bytes).unwrap();
+                            if let (Ok(rec), Ok(want_rec)) = (
+                                serde_json::from_str::<Value>(s),
+                                serde_json::from_str::<Value>(expect["output"].as_str().unwrap()),
+                            ) {
+                                let (out, counts) =
+                                    redactor.redact_record(&rec, &row_key, "r1").unwrap();
+                                let want_counts: KindCounts =
+                                    serde_json::from_value(expect["counts"].clone()).unwrap();
+                                if out != want_rec || counts != want_counts {
+                                    failures.push(format!(
+                                        "line {idx} ({id}) mask_line record mismatch"
+                                    ));
+                                }
+                                mask_line_record += 1;
+                            } else {
+                                // Non-RFC-8259 JSON constants (NaN, Infinity, 1e400) accepted by Python json.loads
+                                mask_line_non_rfc_json += 1;
+                            }
                         }
+                        "text" => {
+                            if let Ok(s) = std::str::from_utf8(&raw_bytes) {
+                                let (out, counts) =
+                                    redactor.redact_text(s, &row_key, "r1").unwrap();
+                                let want_out = expect["output"].as_str().unwrap();
+                                let want_counts: KindCounts =
+                                    serde_json::from_value(expect["counts"].clone()).unwrap();
+                                if out != want_out || counts != want_counts {
+                                    failures
+                                        .push(format!("line {idx} ({id}) mask_line text mismatch"));
+                                }
+                            }
+                            mask_line_text += 1;
+                        }
+                        "tombstone" => {
+                            mask_line_tombstone += 1;
+                        }
+                        "skip" => {
+                            mask_line_skip += 1;
+                        }
+                        other => panic!("unexpected mask_line route {other} at line {idx}"),
                     }
                     checked += 1;
                 }
@@ -911,6 +912,11 @@ mod tests {
             }
         }
         assert_eq!(checked, 54_472);
+        assert_eq!(mask_line_record, 58);
+        assert_eq!(mask_line_non_rfc_json, 3);
+        assert_eq!(mask_line_text, 15);
+        assert_eq!(mask_line_tombstone, 5);
+        assert_eq!(mask_line_skip, 2);
         assert!(
             failures.is_empty(),
             "failures ({}):\n{}",
@@ -1014,5 +1020,39 @@ mod tests {
         eprintln!("M4_BENCHMARK: 500-record detect_record p95 = {p95_ms:.3} ms");
         #[cfg(not(debug_assertions))]
         assert!(p95_ms < 1623.0, "M4 p95 {p95_ms} ms exceeded 1623 ms");
+    }
+
+    #[test]
+    fn redact_record_preserves_input_key_order() {
+        let r = R1Redactor::new();
+        let key = test_key();
+        let tok = format!("ghp_{}", "A".repeat(36));
+        let raw = format!(r#"{{"z":"{tok}","a":"plain","m":1}}"#);
+        let rec: Value = serde_json::from_str(&raw).unwrap();
+        let (out, _) = r.redact_record(&rec, &key, "r1").unwrap();
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(
+            serialized.starts_with(r#"{"z":"[REDACTED:github-token:"#)
+                && serialized.ends_with(r#"","a":"plain","m":1}"#),
+            "key order lost: {serialized}"
+        );
+    }
+
+    #[test]
+    fn adversarial_no_quadratic_rescan() {
+        let r = R1Redactor::new();
+        let key = test_key();
+        for s in [
+            "xsk-".repeat(50_000),
+            format!("{}{}", "a".repeat(50), "secret=").repeat(3_500),
+        ] {
+            let t0 = Instant::now();
+            let _ = r.redact_text(&s, &key, "r1").unwrap();
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed.as_secs_f64() < 2.0,
+                "adversarial rescan took {elapsed:?}"
+            );
+        }
     }
 }
