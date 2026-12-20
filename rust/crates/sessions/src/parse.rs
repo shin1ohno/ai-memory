@@ -911,9 +911,10 @@ impl<C: CodexNormalizer> Parser for DefaultParser<C> {
             let ts = rec_map
                 .get("timestamp")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            if let Some(ref ts_str) = ts {
+            if let Some(ref ts_str) = ts
+                && !ts_str.is_empty()
+            {
                 if delta.started_at.as_ref().is_none_or(|s| ts_str < s) {
                     delta.started_at = Some(ts_str.clone());
                 }
@@ -925,9 +926,9 @@ impl<C: CodexNormalizer> Parser for DefaultParser<C> {
             let cwd = rec_map
                 .get("cwd")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             if let Some(ref c) = cwd
+                && !c.is_empty()
                 && delta.first_cwd.is_none()
             {
                 delta.first_cwd = Some(c.clone());
@@ -1532,5 +1533,7 @@ mod tests {
             Some("2026-10-01T10:00:00Z")
         );
         assert_eq!(out.delta.first_cwd.as_deref(), Some("/work/a"));
+        assert_eq!(out.docs[0]["ts"], "");
+        assert_eq!(out.docs[0]["cwd"], "");
     }
 }

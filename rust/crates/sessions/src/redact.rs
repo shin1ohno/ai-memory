@@ -237,7 +237,11 @@ where
 {
     outside_placeholders(text, |segment, out| {
         let mut last = 0;
-        for caps in regex.captures_iter(segment) {
+        let mut search_pos = 0;
+        while search_pos <= segment.len() {
+            let Some(caps) = regex.captures_at(segment, search_pos) else {
+                break;
+            };
             let full = caps.get(0).unwrap();
             let body = caps.name("body").unwrap();
             if end_boundary {
@@ -251,6 +255,8 @@ where
                     .next()
                     .is_some_and(is_py_word_char);
                 if last_word == next_word {
+                    let step = body.as_str().chars().next().map_or(1, char::len_utf8);
+                    search_pos = body.start() + step;
                     continue;
                 }
             }
@@ -262,6 +268,16 @@ where
                 out.push_str(body.as_str());
             }
             last = full.end();
+            search_pos = full.end();
+            if full.start() == full.end() {
+                if search_pos >= segment.len() {
+                    break;
+                }
+                search_pos += segment[search_pos..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+            }
         }
         out.push_str(&segment[last..]);
     })
@@ -1059,5 +1075,19 @@ mod tests {
                 "adversarial rescan took {elapsed:?}"
             );
         }
+    }
+
+    #[test]
+    fn google_api_key_rejected_end_boundary_retries_from_start_plus_one() {
+        let r = R1Redactor::new();
+        let key = test_key();
+        let s = format!("AIza{}-AIza{}", "a".repeat(9), "b".repeat(35));
+        let (out, counts) = r.redact_text(&s, &key, "r1").unwrap();
+        assert_eq!(counts.get("google-api-key"), Some(&1), "out={out}");
+        assert!(out.starts_with(&format!("AIza{}-[REDACTED:google-api-key:", "a".repeat(9))));
+        assert_eq!(
+            r.detect_text(&s, "r1", REDACT_MAX_VALUE_CHARS).unwrap(),
+            vec!["google-api-key"]
+        );
     }
 }
