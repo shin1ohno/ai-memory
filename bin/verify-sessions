@@ -2,12 +2,12 @@
 """Session and MCP cutover verification / recovery helper (W5).
 
 Subcommands:
-  --mark-cut            Append {ts, stage, seq_cut} to t_cut.jsonl before W5a.
-  --mark-mcp-cut        Append {ts, stage, kind} to t_mcp_cut.jsonl before S2R/S3.
-  --check-hold          Verify recovery hold lock, L1 effective state, and maint idle.
-  --list-writes         List session_keys written since --since from session-writes.jsonl.
-  --extract-memory-docs Extract memory document IDs/metadata written since --since (W5b).
-  --self-check          Validate ccs engine parity, state.json schema, and flock exclusion.
+  mark-cut            Append {ts, stage, seq_cut} to t_cut.jsonl before W5a.
+  mark-mcp-cut        Append {ts, stage, kind} to t_mcp_cut.jsonl before S2R/S3.
+  check-hold          Verify recovery hold lock, L1 effective state, and maint idle.
+  list-writes         List session_keys written since --since from journal (+ ES _seq_no union).
+  extract-memory-docs Extract memory document IDs/metadata written since --since (plan §4.2).
+  self-check          Validate ccs engine parity, state.json schema, and flock exclusion.
 """
 
 from __future__ import annotations
@@ -30,10 +30,27 @@ DEFAULT_T_MCP_CUT = "/var/lib/ai-memory/t_mcp_cut.jsonl"
 DEFAULT_JOURNAL = "/var/lib/ai-memory/session-writes.jsonl"
 DEFAULT_HOLD_PID = "/run/session-recovery-hold.pid"
 DEFAULT_MAINT_LOCK = "/run/lock/memory-session-maint.lock"
+DEFAULT_SESSION_INDEX = "memory-session-v4"
+DEFAULT_MEMORY_INDICES = "memory-fact-v4,memory-knowledge-v4,memory-episode-v4"
+EXPECTED_MAINT_ARGV = [
+    "/opt/es-memory/venv/bin/python",
+    "/opt/es-memory/app-v2/sessions_maint.py",
+    "run",
+]
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_ts(raw: str) -> datetime:
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _es_request(
@@ -62,35 +79,35 @@ def _es_request(
 
 def _query_max_seq_no(es_url: str, index: str, es_user: str, es_password: str, verify_certs: bool) -> int:
     if not es_url:
-        return 0
+        raise ValueError("ES_URL (--es-url) is required for mark-cut when --seq-cut is omitted")
     body = {
         "size": 1,
         "sort": [{"_seq_no": {"order": "desc"}}],
         "_source": False,
         "seq_no_primary_term": True,
     }
-    try:
-        res = _es_request(es_url, f"/{index}/_search", body, es_user, es_password, verify_certs)
-        hits = res.get("hits", {}).get("hits", [])
-        if not hits:
-            return 0
-        return int(hits[0].get("_seq_no", 0))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return 0
-        raise
+    res = _es_request(es_url, f"/{index}/_search", body, es_user, es_password, verify_certs)
+    hits = res.get("hits", {}).get("hits", [])
+    if not hits:
+        raise ValueError(f"no hits in index {index}; cannot determine seq_cut")
+    return int(hits[0]["_seq_no"])
 
 
 def cmd_mark_cut(args: argparse.Namespace) -> int:
+    es_password = os.environ.get("ES_PASSWORD", "")
     seq_cut = args.seq_cut
     if seq_cut is None:
-        seq_cut = _query_max_seq_no(
-            args.es_url,
-            args.session_index,
-            args.es_user,
-            args.es_password,
-            not args.insecure,
-        )
+        try:
+            seq_cut = _query_max_seq_no(
+                args.es_url,
+                args.session_index,
+                args.es_user,
+                es_password,
+                not args.insecure,
+            )
+        except (ValueError, urllib.error.HTTPError, urllib.error.URLError) as exc:
+            print(f"ERROR: mark-cut failed: {exc}", file=sys.stderr)
+            return 1
     record = {
         "ts": _utc_now_iso(),
         "stage": args.stage,
@@ -122,62 +139,168 @@ def cmd_mark_mcp_cut(args: argparse.Namespace) -> int:
     return 0
 
 
+def _es_seq_gt_keys(
+    es_url: str,
+    index: str,
+    seq_cut: int,
+    es_user: str,
+    es_password: str,
+    verify_certs: bool,
+) -> set[str]:
+    keys: set[str] = set()
+    search_after = None
+    while True:
+        body: dict = {
+            "size": 500,
+            "query": {"range": {"_seq_no": {"gt": seq_cut}}},
+            "_source": ["session_key"],
+            "sort": [{"_seq_no": {"order": "asc"}}],
+        }
+        if search_after is not None:
+            body["search_after"] = search_after
+        res = _es_request(es_url, f"/{index}/_search", body, es_user, es_password, verify_certs)
+        hits = res.get("hits", {}).get("hits", [])
+        if not hits:
+            break
+        for hit in hits:
+            sk = hit.get("_source", {}).get("session_key") or hit.get("_id")
+            if sk:
+                keys.add(str(sk))
+        search_after = hits[-1].get("sort")
+        if not search_after or len(hits) < 500:
+            break
+    return keys
+
+
 def cmd_list_writes(args: argparse.Namespace) -> int:
+    try:
+        since_dt = _parse_iso_ts(args.since)
+    except ValueError as exc:
+        print(f"ERROR: invalid --since timestamp {args.since!r}: {exc}", file=sys.stderr)
+        return 2
+
     journal = Path(args.journal)
     if not journal.exists():
-        print(json.dumps({"since": args.since, "session_keys": [], "count": 0}))
-        return 0
+        print(f"ERROR: missing write journal: {journal}", file=sys.stderr)
+        return 1
+
     keys: set[str] = set()
-    procs = set(args.proc) if args.proc else {"server", "session-maint"}
+    procs = set(args.proc) if args.proc else {"server", "maint"}
     with journal.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
             entry = json.loads(line)
-            if entry.get("ts", "") >= args.since and entry.get("proc") in procs:
+            ts_raw = entry.get("ts", "")
+            if not ts_raw:
+                continue
+            if _parse_iso_ts(ts_raw) >= since_dt and entry.get("proc") in procs:
                 sk = entry.get("session_key")
                 if sk:
                     keys.add(str(sk))
+
+    if args.es_url and args.seq_cut is not None:
+        es_password = os.environ.get("ES_PASSWORD", "")
+        keys |= _es_seq_gt_keys(
+            args.es_url,
+            args.session_index,
+            args.seq_cut,
+            args.es_user,
+            es_password,
+            not args.insecure,
+        )
+
     sorted_keys = sorted(keys)
-    print(json.dumps({"since": args.since, "session_keys": sorted_keys, "count": len(sorted_keys)}))
-    return 0
+    missing_source: list[str] = []
+    if args.check_source:
+        state_path = Path(args.state_file).expanduser()
+        if not state_path.exists():
+            print(f"ERROR: --check-source state file not found: {state_path}", file=sys.stderr)
+            return 1
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        known_keys = {
+            str(v.get("session_key"))
+            for v in state.get("files", {}).values()
+            if isinstance(v, dict) and v.get("session_key")
+        }
+        missing_source = [k for k in sorted_keys if k not in known_keys]
+
+    out = {"since": args.since, "session_keys": sorted_keys, "count": len(sorted_keys)}
+    if args.check_source:
+        out["missing_source"] = missing_source
+    print(json.dumps(out))
+    return 1 if missing_source else 0
 
 
 def cmd_extract_memory_docs(args: argparse.Namespace) -> int:
+    try:
+        _parse_iso_ts(args.since)
+    except ValueError as exc:
+        print(f"ERROR: invalid --since timestamp {args.since!r}: {exc}", file=sys.stderr)
+        return 2
+
+    es_password = os.environ.get("ES_PASSWORD", "")
     indices = [x.strip() for x in args.indices.split(",") if x.strip()]
     results: list[dict] = []
     for idx in indices:
-        body = {
-            "size": args.limit,
-            "query": {"range": {"created_at": {"gte": args.since}}},
-            "_source": ["id", "user_id", "dataset", "provenance", "created_at", "updated_at"],
-            "sort": [{"created_at": {"order": "asc"}}],
-        }
-        try:
-            res = _es_request(
-                args.es_url,
-                f"/{idx}/_search",
-                body,
-                args.es_user,
-                args.es_password,
-                not args.insecure,
-            )
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                continue
-            raise
-        for hit in res.get("hits", {}).get("hits", []):
-            src = hit.get("_source", {})
-            results.append(
-                {
-                    "index": idx,
-                    "_id": hit.get("_id"),
-                    "dataset": src.get("dataset"),
-                    "provenance": src.get("provenance"),
-                    "created_at": src.get("created_at"),
-                }
-            )
+        search_after = None
+        while True:
+            body: dict = {
+                "size": args.limit,
+                "query": {
+                    "bool": {
+                        "should": [
+                            {"range": {"provenance.written_at": {"gte": args.since}}},
+                            {"range": {"superseded_at": {"gte": args.since}}},
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                },
+                "_source": [
+                    "id",
+                    "user_id",
+                    "dataset",
+                    "provenance",
+                    "superseded_at",
+                    "derived_from",
+                    "promoted_to",
+                ],
+                "sort": [{"provenance.written_at": {"order": "asc"}}, {"_id": {"order": "asc"}}],
+            }
+            if search_after is not None:
+                body["search_after"] = search_after
+            try:
+                res = _es_request(
+                    args.es_url,
+                    f"/{idx}/_search",
+                    body,
+                    args.es_user,
+                    es_password,
+                    not args.insecure,
+                )
+            except urllib.error.HTTPError as exc:
+                print(f"ERROR: index {idx} returned HTTP {exc.code}", file=sys.stderr)
+                return 1
+            hits = res.get("hits", {}).get("hits", [])
+            if not hits:
+                break
+            for hit in hits:
+                src = hit.get("_source", {})
+                results.append(
+                    {
+                        "index": idx,
+                        "_id": hit.get("_id"),
+                        "dataset": src.get("dataset"),
+                        "provenance": src.get("provenance"),
+                        "superseded_at": src.get("superseded_at"),
+                        "derived_from": src.get("derived_from"),
+                        "promoted_to": src.get("promoted_to"),
+                    }
+                )
+            search_after = hits[-1].get("sort")
+            if not search_after or len(hits) < args.limit:
+                break
     print(json.dumps({"since": args.since, "count": len(results), "docs": results}))
     return 0
 
@@ -228,6 +351,7 @@ def validate_state_json(data: object, stat_fn=os.stat) -> tuple[bool, list[str],
 
 def cmd_check_hold(args: argparse.Namespace) -> int:
     failures: list[str] = []
+    systemctl = os.environ.get("SYSTEMCTL", "systemctl")
     pid_file = Path(args.hold_pid_file)
     if not pid_file.exists():
         failures.append(f"missing hold pid file: {pid_file}")
@@ -239,7 +363,7 @@ def cmd_check_hold(args: argparse.Namespace) -> int:
             failures.append("hold pid file is not numeric")
             child_pid = None
         main_pid_out = subprocess.run(
-            ["systemctl", "show", "-p", "MainPID", "--value", "session-recovery-hold"],
+            [systemctl, "show", "-p", "MainPID", "--value", "session-recovery-hold"],
             capture_output=True,
             text=True,
         ).stdout.strip()
@@ -275,8 +399,38 @@ def cmd_check_hold(args: argparse.Namespace) -> int:
         if main_pid is None or not any(int(h.get("pid", -1)) == main_pid for h in holders):
             failures.append(f"MainPID {main_pid} does not hold FLOCK on {args.maint_lock}")
 
+    # Verify L1 effective state on proxy, maint unit, and ports
+    proxy_pid = subprocess.run(
+        [systemctl, "show", "-p", "MainPID", "--value", "memory-v2-proxy"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if not proxy_pid.isdigit() or int(proxy_pid) <= 0:
+        failures.append("memory-v2-proxy has no active MainPID")
+    else:
+        env_path = Path(f"/proc/{proxy_pid}/environ")
+        if not env_path.exists():
+            failures.append(f"missing {env_path}")
+        else:
+            env_map = {}
+            for item in env_path.read_bytes().split(b"\0"):
+                if b"=" in item:
+                    k, v = item.split(b"=", 1)
+                    env_map[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+            sess_url = env_map.get("UPSTREAM_SESSIONS_URL") or env_map.get("UPSTREAM_URL", "")
+            if sess_url != "http://127.0.0.1:8010/memory":
+                failures.append(f"proxy effective sessions upstream is {sess_url!r}, expected http://127.0.0.1:8010/memory")
+
+    maint_exec = subprocess.run(
+        [systemctl, "show", "-p", "ExecStart", "--value", "memory-session-maint.service"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if "argv[]=/opt/es-memory/venv/bin/python /opt/es-memory/app-v2/sessions_maint.py run" not in maint_exec:
+        failures.append(f"memory-session-maint.service ExecStart is not Python L1: {maint_exec}")
+
     maint_state = subprocess.run(
-        ["systemctl", "is-active", "memory-session-maint.service"],
+        [systemctl, "is-active", "memory-session-maint.service"],
         capture_output=True,
         text=True,
     ).stdout.strip()
@@ -291,6 +445,9 @@ def cmd_check_hold(args: argparse.Namespace) -> int:
 
 
 def cmd_self_check(args: argparse.Namespace) -> int:
+    if not args.ccs_bin:
+        print(json.dumps({"ok": False, "error": "--ccs-bin is required so flock exclusion is actually tested"}))
+        return 1
     state_path = Path(args.state_file).expanduser()
     if not state_path.exists():
         print(json.dumps({"ok": False, "error": f"state file not found: {state_path}"}))
@@ -306,11 +463,10 @@ def cmd_self_check(args: argparse.Namespace) -> int:
     with lock_path.open("a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            if args.ccs_bin:
-                p = subprocess.run([args.ccs_bin, "ingest"], capture_output=True, text=True, timeout=15)
-                if p.returncode != 0:
-                    print(json.dumps({"ok": False, "error": f"ccs ingest failed under lock: {p.returncode}"}))
-                    return 1
+            p = subprocess.run([args.ccs_bin, "ingest"], capture_output=True, text=True, timeout=15)
+            if p.returncode != 0:
+                print(json.dumps({"ok": False, "error": f"ccs ingest failed under lock: {p.returncode}"}))
+                return 1
         finally:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
     print(json.dumps({"ok": True, "defaults": defaults}))
@@ -327,8 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     mc.add_argument("--t-cut-file", default=DEFAULT_T_CUT)
     mc.add_argument("--es-url", default=os.environ.get("ES_URL", ""))
     mc.add_argument("--es-user", default=os.environ.get("ES_USER", "elastic"))
-    mc.add_argument("--es-password", default=os.environ.get("ES_PASSWORD", ""))
-    mc.add_argument("--session-index", default=os.environ.get("SESSION_INDEX", "memory-session"))
+    mc.add_argument("--session-index", default=os.environ.get("SESSION_INDEX", DEFAULT_SESSION_INDEX))
     mc.add_argument("--insecure", action="store_true")
 
     mmc = sub.add_parser("mark-mcp-cut")
@@ -339,13 +494,19 @@ def build_parser() -> argparse.ArgumentParser:
     lw.add_argument("--since", required=True)
     lw.add_argument("--journal", default=os.environ.get("SESSION_WRITE_JOURNAL", DEFAULT_JOURNAL))
     lw.add_argument("--proc", action="append", default=[])
+    lw.add_argument("--es-url", default=os.environ.get("ES_URL", ""))
+    lw.add_argument("--es-user", default=os.environ.get("ES_USER", "elastic"))
+    lw.add_argument("--session-index", default=os.environ.get("SESSION_INDEX", DEFAULT_SESSION_INDEX))
+    lw.add_argument("--seq-cut", type=int, default=None)
+    lw.add_argument("--check-source", action="store_true")
+    lw.add_argument("--state-file", default="~/.claude/session-search/state.json")
+    lw.add_argument("--insecure", action="store_true")
 
     em = sub.add_parser("extract-memory-docs")
     em.add_argument("--since", required=True)
     em.add_argument("--es-url", required=True)
     em.add_argument("--es-user", default=os.environ.get("ES_USER", "elastic"))
-    em.add_argument("--es-password", default=os.environ.get("ES_PASSWORD", ""))
-    em.add_argument("--indices", default="memory-fact,memory-knowledge,memory-episode")
+    em.add_argument("--indices", default=DEFAULT_MEMORY_INDICES)
     em.add_argument("--limit", type=int, default=500)
     em.add_argument("--insecure", action="store_true")
 

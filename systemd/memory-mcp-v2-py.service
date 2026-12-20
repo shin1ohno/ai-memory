@@ -11,11 +11,15 @@ Group=root
 WorkingDirectory=/opt/es-memory/app-v2
 EnvironmentFile=/opt/es-memory/memory-v2.env
 EnvironmentFile=-/opt/es-memory/proxy-secret.env
-Environment=FACT_INDEX=memory-fact
-Environment=KNOWLEDGE_INDEX=memory-knowledge
-Environment=EPISODE_INDEX=memory-episode
+EnvironmentFile=-/opt/es-memory/embedding-v4.env
+Environment=EMBEDDING_MODEL=voyage-4-large
+Environment=FACT_INDEX=memory-fact-v4
+Environment=KNOWLEDGE_INDEX=memory-knowledge-v4
+Environment=EPISODE_INDEX=memory-episode-v4
+Environment=SESSION_INDEX=memory-session-v4
+Environment=SESSION_MESSAGE_INDEX=memory-session-message-v4
 Environment=STATS_INDEX=memory-stats
-Environment=ALL_ALIAS=memory-all
+Environment=ALL_ALIAS=memory-all-v4
 Environment="CLIENT_POLICY=memory-keeper=;monitoring-prober=;memory-mirror=ingest,forget@file-memory;session-search-pro-dev=;session-search-mini=;session-search-neo="
 ExecStart=/opt/es-memory/venv/bin/uvicorn server:app --host 127.0.0.1 --port 8010 --workers 1 --no-access-log
 Restart=on-failure

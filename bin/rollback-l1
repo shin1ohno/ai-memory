@@ -10,6 +10,7 @@ SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 WAIT_PORT_HOST="${WAIT_PORT_HOST:-127.0.0.1}"
 WAIT_PORT="${WAIT_PORT:-8010}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-30}"
+TIMER_STOPPED=0
 
 usage() {
   echo "Usage: $0 <S0|S1|S1T|S2R|S2|S3|S4|S5>" >&2
@@ -18,6 +19,20 @@ usage() {
 
 [ "$#" -eq 1 ] || usage
 stage=$1
+
+restore_timer_on_error() {
+  if [ "$TIMER_STOPPED" -eq 1 ]; then
+    "$SYSTEMCTL" start memory-session-maint.timer || true
+  fi
+}
+trap restore_timer_on_error ERR
+
+stop_quiet() {
+  local unit
+  for unit in "$@"; do
+    "$SYSTEMCTL" stop "$unit" 2>/dev/null || true
+  done
+}
 
 install_proxy_dropin() {
   install -D -m 644 \
@@ -49,49 +64,55 @@ wait_listen_8010() {
 
 case "$stage" in
   S0)
-    "$SYSTEMCTL" stop memory-v2-proxy
+    stop_quiet memory-v2-proxy
     "$SYSTEMCTL" start memory-v2-proxy-py
     ;;
   S1|S1T)
-    "$SYSTEMCTL" stop memory-v2-proxy-rs memory-mcp-rs memory-mcp-canary-rs memory-mcp-canary-py
-    "$SYSTEMCTL" stop memory-v2-proxy
+    stop_quiet memory-v2-proxy-rs memory-mcp-rs memory-mcp-canary-rs memory-mcp-canary-py
+    stop_quiet memory-v2-proxy
     "$SYSTEMCTL" start memory-v2-proxy-py
     ;;
   S2R)
     install_proxy_dropin
     "$SYSTEMCTL" daemon-reload
     "$SYSTEMCTL" restart memory-v2-proxy
-    "$SYSTEMCTL" stop memory-mcp-rs
+    stop_quiet memory-mcp-rs
     ;;
   S2|S3)
     "$SYSTEMCTL" stop memory-session-maint.timer
+    TIMER_STOPPED=1
     install_proxy_dropin
     install_maint_dropin
     "$SYSTEMCTL" daemon-reload
     "$SYSTEMCTL" restart memory-v2-proxy
-    "$SYSTEMCTL" stop memory-mcp-rs
+    stop_quiet memory-mcp-rs
     "$SYSTEMCTL" start memory-session-maint.timer
+    TIMER_STOPPED=0
     ;;
   S4)
     "$SYSTEMCTL" stop memory-session-maint.timer
+    TIMER_STOPPED=1
     install_proxy_dropin
     install_maint_dropin
     "$SYSTEMCTL" daemon-reload
-    "$SYSTEMCTL" stop memory-mcp-v2
+    stop_quiet memory-mcp-v2
     "$SYSTEMCTL" start memory-mcp-v2-py
     wait_listen_8010
     "$SYSTEMCTL" restart memory-v2-proxy
-    "$SYSTEMCTL" stop memory-mcp-rs
+    stop_quiet memory-mcp-rs
     "$SYSTEMCTL" start memory-session-maint.timer
+    TIMER_STOPPED=0
     ;;
   S5)
     "$SYSTEMCTL" stop memory-session-maint.timer
+    TIMER_STOPPED=1
     install_maint_dropin
     "$SYSTEMCTL" daemon-reload
-    "$SYSTEMCTL" stop memory-mcp-v2
+    stop_quiet memory-mcp-v2
     "$SYSTEMCTL" start memory-mcp-v2-py
     wait_listen_8010
     "$SYSTEMCTL" start memory-session-maint.timer
+    TIMER_STOPPED=0
     ;;
   *)
     usage

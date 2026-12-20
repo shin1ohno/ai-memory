@@ -17,6 +17,7 @@ Environment=STATS_INDEX=rust-canary-stats
 Environment=ALL_ALIAS=rust-canary-all
 Environment=SESSION_INDEX=rust-canary-session
 Environment=SESSION_MESSAGE_INDEX=rust-canary-session-message
+Environment=SESSION_ARCHIVE_BACKEND=none
 Environment=SHADOW_READONLY=0
 Environment="CLIENT_POLICY=memory-keeper=;monitoring-prober=;memory-mirror=ingest,forget@file-memory;session-search-pro-dev=;session-search-mini=;session-search-neo="
 ExecStart=/opt/es-memory/venv/bin/uvicorn server:app --host 127.0.0.1 --port 18012 --workers 1 --no-access-log
