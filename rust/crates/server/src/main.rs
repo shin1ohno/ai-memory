@@ -231,8 +231,12 @@ async fn main() -> ExitCode {
 
     eprintln!("ai-memory-server listening on {addr} (shadow_readonly={shadow_readonly})");
 
+    let shutdown_for_signal = mcp_shutdown.clone();
     let res = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_for_signal.shutdown();
+        })
         .await;
 
     mcp_shutdown.shutdown();

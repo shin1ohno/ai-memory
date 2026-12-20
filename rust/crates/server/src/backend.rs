@@ -331,7 +331,11 @@ where
 
         if !self.shadow_readonly && !res.hits.is_empty() {
             let top_ids: Vec<String> = res.hits.iter().take(3).map(|h| h.id.clone()).collect();
-            bump_use_counts(self.es.as_ref(), &self.es_config, &top_ids).await;
+            let es = Arc::clone(&self.es);
+            let es_config = self.es_config.clone();
+            tokio::spawn(async move {
+                bump_use_counts(es.as_ref(), &es_config, &top_ids).await;
+            });
         }
 
         let mut hits = Vec::with_capacity(res.hits.len());
@@ -743,6 +747,18 @@ mod tests {
             )
             .await
             .unwrap();
+        for _ in 0..20 {
+            if es_rw
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with("/_update_by_query"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert!(
             es_rw
                 .0

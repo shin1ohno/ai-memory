@@ -129,7 +129,6 @@ where
 
     let mut http_config = StreamableHttpServerConfig::default();
     http_config.legacy_session_mode = true;
-    http_config.sse_keep_alive = None;
     let rmcp_cancel = http_config.cancellation_token.clone();
 
     let inner = StreamableHttpService::new(
