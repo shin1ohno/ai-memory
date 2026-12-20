@@ -1011,9 +1011,11 @@ async fn c_http_7_8_9_headers_sse_routing_and_redirects() {
 
 #[tokio::test]
 async fn c_http_10_no_query_strings_in_logs() {
+    type LogBuffer = Arc<Mutex<Vec<String>>>;
+
     #[derive(Clone, Default)]
     struct GlobalTestSubscriber {
-        capture: Arc<Mutex<Option<Arc<Mutex<Vec<String>>>>>>,
+        capture: Arc<Mutex<Option<LogBuffer>>>,
     }
 
     struct MsgVisitor<'a>(&'a mut Vec<String>);
