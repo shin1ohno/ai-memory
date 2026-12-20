@@ -1,0 +1,3 @@
+# Compiled binaries built by .github/workflows/release.yml and pinned in setup's
+# cookbooks/lxc-es-memory/files/ai-memory-bin.pin. One binary name per line.
+ai-memory-noop
