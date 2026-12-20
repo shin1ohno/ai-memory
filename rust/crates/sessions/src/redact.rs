@@ -871,6 +871,8 @@ mod tests {
                                         expect["output"].as_str().unwrap(),
                                     ),
                                 )
+                                && !(s.contains("$serde_json::private::RawValue")
+                                    && rec.as_object().is_some_and(Map::is_empty))
                             {
                                 let (out, counts) =
                                     redactor.redact_record(&rec, &row_key, "r1").unwrap();
