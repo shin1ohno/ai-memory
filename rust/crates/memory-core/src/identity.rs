@@ -8,6 +8,7 @@
 //! destructive-op matrix (`authorize_supersede`), `IdentityGate`, and `AUDIT`
 //! formatting without any HTTP or MCP framework dependency.
 
+use std::ffi::OsStr;
 use std::fmt;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
@@ -19,7 +20,7 @@ use serde_json::Value;
 
 use crate::policy::{
     SESSION_SCOPE_POLICY_ENV, SessionScopePolicy, authorize_session_scope,
-    load_session_scope_policy,
+    load_session_scope_policy_os,
 };
 use crate::scoring::{format_iso_utc, now_unix_secs};
 
@@ -82,10 +83,24 @@ impl std::error::Error for ProxyAuthError {}
 /// `S-A3` wraps this struct in a local newtype in `server/src/sessions_gate.rs`
 /// to implement `sessions::seam::SessionsGate` without adding a dependency from
 /// `memory-core` to `sessions`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct IdentityGate {
-    proxy_shared_secret: String,
+    proxy_shared_secret: Vec<u8>,
     session_scope_policy: SessionScopePolicy,
+}
+
+impl fmt::Debug for IdentityGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secret_state = if self.proxy_shared_secret.is_empty() {
+            "[unset]"
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("IdentityGate")
+            .field("proxy_shared_secret", &secret_state)
+            .field("session_scope_policy", &self.session_scope_policy)
+            .finish()
+    }
 }
 
 impl Default for IdentityGate {
@@ -100,15 +115,25 @@ impl IdentityGate {
         session_scope_policy: SessionScopePolicy,
     ) -> Self {
         IdentityGate {
-            proxy_shared_secret: proxy_shared_secret.into(),
+            proxy_shared_secret: proxy_shared_secret.into().into_bytes(),
             session_scope_policy,
         }
     }
 
     pub fn from_env() -> Self {
-        let secret = std::env::var(PROXY_SHARED_SECRET_ENV).unwrap_or_default();
-        let policy_raw = std::env::var(SESSION_SCOPE_POLICY_ENV).ok();
-        let session_scope_policy = load_session_scope_policy(policy_raw.as_deref());
+        let secret_os = std::env::var_os(PROXY_SHARED_SECRET_ENV);
+        let policy_os = std::env::var_os(SESSION_SCOPE_POLICY_ENV);
+        Self::from_env_values(secret_os.as_deref(), policy_os.as_deref())
+    }
+
+    pub fn from_env_values(
+        proxy_shared_secret: Option<&OsStr>,
+        session_scope_policy: Option<&OsStr>,
+    ) -> Self {
+        let secret = proxy_shared_secret
+            .map(|os| os.as_encoded_bytes().to_vec())
+            .unwrap_or_default();
+        let session_scope_policy = load_session_scope_policy_os(session_scope_policy);
         IdentityGate {
             proxy_shared_secret: secret,
             session_scope_policy,
@@ -143,7 +168,8 @@ impl IdentityGate {
     /// `tools/call`, where an unset `PROXY_SHARED_SECRET` is a no-op and a
     /// mismatch fails closed with [`ProxyAuthError`].
     pub fn parse_mcp_identity(&self, headers: &Headers) -> Result<Identity, ProxyAuthError> {
-        parse_identity(headers, &self.proxy_shared_secret)
+        require_proxy_secret_bytes(headers, &self.proxy_shared_secret)?;
+        Ok(parse_identity_headers(headers))
     }
 
     /// `authorize_session_scope` (`identity.py:540`).
@@ -166,19 +192,17 @@ pub fn get_header<'a>(headers: &'a Headers, name: &str) -> &'a str {
         .unwrap_or("")
 }
 
-fn verify_proxy_secret(headers: &Headers, expected: &str) -> bool {
+fn verify_proxy_secret(headers: &Headers, expected: &[u8]) -> bool {
     let got = get_header(headers, HEADER_PROXY_SECRET);
     if got.is_empty() {
         return false;
     }
-    verify_slices_are_equal(got.as_bytes(), expected.as_bytes()).is_ok()
+    verify_slices_are_equal(got.as_bytes(), expected).is_ok()
 }
 
-/// Reject requests that did not come through the trusted proxy when
-/// `proxy_shared_secret` is non-empty (`identity.py:90`).
-pub fn require_proxy_secret(
+fn require_proxy_secret_bytes(
     headers: &Headers,
-    proxy_shared_secret: &str,
+    proxy_shared_secret: &[u8],
 ) -> Result<(), ProxyAuthError> {
     if proxy_shared_secret.is_empty() {
         return Ok(());
@@ -190,10 +214,18 @@ pub fn require_proxy_secret(
     Ok(())
 }
 
+/// Reject requests that did not come through the trusted proxy when
+/// `proxy_shared_secret` is non-empty (`identity.py:90`).
+pub fn require_proxy_secret(
+    headers: &Headers,
+    proxy_shared_secret: &str,
+) -> Result<(), ProxyAuthError> {
+    require_proxy_secret_bytes(headers, proxy_shared_secret.as_bytes())
+}
+
 /// Read the three `X-Verified-*` headers and derive the provenance `agent`
-/// without checking `PROXY_SHARED_SECRET`. Callers at request boundaries should
-/// use [`parse_identity`] or [`IdentityGate::identity`].
-pub fn parse_identity_headers(headers: &Headers) -> Identity {
+/// without checking `PROXY_SHARED_SECRET`.
+fn parse_identity_headers(headers: &Headers) -> Identity {
     let sub = get_header(headers, HEADER_SUB).to_owned();
     let client_id = get_header(headers, HEADER_CLIENT_ID).to_owned();
     let grant = get_header(headers, HEADER_GRANT).to_owned();
@@ -255,15 +287,26 @@ pub fn authorize_supersede(
     contract_authorize_supersede(grant, agent, target_source_class, target_agent)
 }
 
+fn sanitize_supersede_field(value: &str) -> String {
+    value.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+/// Format an audit line for supersede/revise (`identity.py:160`), stripping only
+/// control characters (including newlines) while keeping `=`, `,`, `+`, and the
+/// full `id` without 64-character truncation.
+pub fn format_audit_supersede(target_id: &str, agent: &str, grant: Option<Grant>) -> String {
+    let grant_str = grant.map(Grant::as_str).unwrap_or("none");
+    format!(
+        "AUDIT supersede id={} by={} grant={}",
+        sanitize_supersede_field(target_id),
+        sanitize_supersede_field(agent),
+        sanitize_supersede_field(grant_str),
+    )
+}
+
 /// Emit an audit line for every supersede/revise (`identity.py:160`).
 pub fn audit_supersede(target_id: &str, agent: &str, grant: Option<Grant>) {
-    let grant_str = grant.map(Grant::as_str).unwrap_or("none");
-    eprintln!(
-        "AUDIT supersede id={} by={} grant={}",
-        audit_token(Some(target_id)),
-        audit_token(Some(agent)),
-        audit_token(Some(grant_str)),
-    );
+    eprintln!("{}", format_audit_supersede(target_id, agent, grant));
 }
 
 fn is_safe_audit_byte(b: u8) -> bool {
@@ -315,15 +358,24 @@ pub fn audit_token_json(value: Option<&Value>) -> String {
     }
 }
 
-/// One line per policy refusal (`identity.py:456`). Carries tool, client, and
-/// dataset only — never the arguments, which may hold the document itself.
-pub fn audit_policy_deny(tool: Option<&str>, client: Option<&str>, dataset: Option<&Value>) {
-    eprintln!(
+/// Format one `AUDIT deny` line (`identity.py:456`).
+pub fn format_audit_policy_deny(
+    tool: Option<&str>,
+    client: Option<&str>,
+    dataset: Option<&Value>,
+) -> String {
+    format!(
         "AUDIT deny tool={} client={} dataset={}",
         audit_token(tool),
         audit_token(client),
         audit_token_json(dataset),
-    );
+    )
+}
+
+/// One line per policy refusal (`identity.py:456`). Carries tool, client, and
+/// dataset only — never the arguments, which may hold the document itself.
+pub fn audit_policy_deny(tool: Option<&str>, client: Option<&str>, dataset: Option<&Value>) {
+    eprintln!("{}", format_audit_policy_deny(tool, client, dataset));
 }
 
 #[cfg(test)]
@@ -342,6 +394,7 @@ mod tests {
 
         let gate = IdentityGate::new("top-secret-value", SessionScopePolicy::default());
         assert!(gate.proxy_secret_configured());
+        assert!(!format!("{gate:?}").contains("top-secret-value"));
 
         // Missing or wrong secret is rejected without echoing the secret.
         assert_eq!(gate.identity(&vec![]), Err(GateDenied::Unauthenticated));
@@ -530,5 +583,42 @@ mod tests {
         assert_eq!(audit_token_json(Some(&json!(1.5))), "<float>");
         assert_eq!(audit_token_json(Some(&json!(true))), "<bool>");
         assert_eq!(audit_token_json(Some(&json!("file-memory"))), "file-memory");
+    }
+
+    #[test]
+    fn audit_supersede_strips_control_chars_keeps_symbols_and_full_id() {
+        let long_id = format!("{}=,+", "a".repeat(80));
+        let line = format_audit_supersede(
+            &format!("{long_id}\nAUDIT forged=1"),
+            "user+1@example.com\r\x00",
+            Some(Grant::AuthorizationCode),
+        );
+        assert_eq!(
+            line,
+            format!(
+                "AUDIT supersede id={long_id}AUDIT forged=1 by=user+1@example.com grant=authorization_code"
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_gate_from_env_non_utf8_fails_closed() {
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = OsStr::from_bytes(b"\xff\xfe");
+        let gate = IdentityGate::from_env_values(Some(non_utf8), Some(non_utf8));
+        assert!(gate.proxy_secret_configured());
+        assert!(!format!("{gate:?}").contains("ff"));
+        let headers = vec![
+            ("X-Proxy-Secret".into(), "anything".into()),
+            ("X-Verified-Grant".into(), "authorization_code".into()),
+            ("X-Verified-Sub".into(), "owner@example.com".into()),
+        ];
+        assert_eq!(gate.identity(&headers), Err(GateDenied::Unauthenticated));
+        assert_eq!(gate.parse_mcp_identity(&headers), Err(ProxyAuthError));
+        assert!(matches!(
+            gate.session_scope_policy(),
+            SessionScopePolicy::DenyAll(r) if r.contains("non-UTF-8")
+        ));
     }
 }

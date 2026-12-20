@@ -4,6 +4,7 @@
 //! Owner: `S-A1`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -12,7 +13,7 @@ use contracts::mcp::{DATASET_SCOPED_TOOLS, POLICY_DENIED_MESSAGE, RESTRICTED_ING
 use regex::Regex;
 use serde_json::Value;
 
-use crate::identity::{Identity, audit_policy_deny, audit_token};
+use crate::identity::{Identity, audit_policy_deny, audit_token, format_audit_policy_deny};
 
 pub const CLIENT_POLICY_ENV: &str = "CLIENT_POLICY";
 pub const SESSION_SCOPE_POLICY_ENV: &str = "SESSION_SCOPE_POLICY";
@@ -98,8 +99,20 @@ pub enum ClientPolicyState {
 
 impl ClientPolicyState {
     pub fn from_env() -> Self {
-        let raw = std::env::var(CLIENT_POLICY_ENV).ok();
-        load_client_policy(raw.as_deref())
+        let raw = std::env::var_os(CLIENT_POLICY_ENV);
+        load_client_policy_os(raw.as_deref())
+    }
+}
+
+/// Load `CLIENT_POLICY` from an optional raw `OsStr` env value (`NotPresent` ->
+/// `Unset`; non-UTF-8 -> `Invalid` so the gate fails closed).
+pub fn load_client_policy_os(spec: Option<&OsStr>) -> ClientPolicyState {
+    match spec {
+        None => ClientPolicyState::Unset,
+        Some(os) => match os.to_str() {
+            Some(s) => load_client_policy(Some(s)),
+            None => ClientPolicyState::Invalid("non-UTF-8 CLIENT_POLICY".to_owned()),
+        },
     }
 }
 
@@ -410,8 +423,20 @@ impl Default for SessionScopePolicy {
 
 impl SessionScopePolicy {
     pub fn from_env() -> Self {
-        let raw = std::env::var(SESSION_SCOPE_POLICY_ENV).ok();
-        load_session_scope_policy(raw.as_deref())
+        let raw = std::env::var_os(SESSION_SCOPE_POLICY_ENV);
+        load_session_scope_policy_os(raw.as_deref())
+    }
+}
+
+/// Load `SESSION_SCOPE_POLICY` from an optional raw `OsStr` env value
+/// (`NotPresent` -> `DenyAll("unset")`; non-UTF-8 -> `DenyAll` fail-closed).
+pub fn load_session_scope_policy_os(spec: Option<&OsStr>) -> SessionScopePolicy {
+    match spec {
+        None => SessionScopePolicy::DenyAll("unset".to_owned()),
+        Some(os) => match os.to_str() {
+            Some(s) => load_session_scope_policy(Some(s)),
+            None => SessionScopePolicy::DenyAll("non-UTF-8 SESSION_SCOPE_POLICY".to_owned()),
+        },
     }
 }
 
@@ -1059,6 +1084,95 @@ mod tests {
         assert!(
             session_scope_policy_lines(&SessionScopePolicy::default())[0]
                 .starts_with("SESSIONS scope-policy deny-all")
+        );
+    }
+
+    #[test]
+    fn ingest_dataset_rejections_and_audit_line_omit_document() {
+        let pol_state = load_client_policy(Some(PRODUCTION_POLICY));
+        let mirror = cc("memory-mirror");
+        let secret_doc = "CONFIDENTIAL_DOCUMENT_BODY_SHOULD_NOT_BE_LOGGED";
+
+        // No dataset
+        let no_ds = json!({"document": secret_doc});
+        assert_eq!(
+            authorize_tool_and_audit(&pol_state, &mirror, Some("ingest"), Some(&no_ds)),
+            Err(POLICY_DENIED_MESSAGE)
+        );
+        assert_eq!(
+            format_audit_policy_deny(
+                Some("ingest"),
+                Some(&mirror.client_id),
+                no_ds.get("dataset")
+            ),
+            "AUDIT deny tool=ingest client=memory-mirror dataset=-"
+        );
+
+        // Foreign dataset
+        let foreign_ds = json!({"document": secret_doc, "dataset": "other"});
+        assert_eq!(
+            authorize_tool_and_audit(&pol_state, &mirror, Some("ingest"), Some(&foreign_ds)),
+            Err(POLICY_DENIED_MESSAGE)
+        );
+        let deny_line = format_audit_policy_deny(
+            Some("ingest"),
+            Some(&mirror.client_id),
+            foreign_ds.get("dataset"),
+        );
+        assert_eq!(
+            deny_line,
+            "AUDIT deny tool=ingest client=memory-mirror dataset=other"
+        );
+        assert!(!deny_line.contains(secret_doc));
+
+        // Non-string datasets
+        for (ds, expected_tok) in [
+            (json!(["file-memory"]), "<list>"),
+            (json!(1), "<int>"),
+            (json!({"x": 1}), "<dict>"),
+        ] {
+            let args = json!({"document": secret_doc, "dataset": ds});
+            assert_eq!(
+                authorize_tool_and_audit(&pol_state, &mirror, Some("ingest"), Some(&args)),
+                Err(POLICY_DENIED_MESSAGE)
+            );
+            let line = format_audit_policy_deny(
+                Some("ingest"),
+                Some(&mirror.client_id),
+                args.get("dataset"),
+            );
+            assert_eq!(
+                line,
+                format!("AUDIT deny tool=ingest client=memory-mirror dataset={expected_tok}")
+            );
+            assert!(!line.contains(secret_doc));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_env_policies_fail_closed() {
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = OsStr::from_bytes(b"\xff\xfe");
+
+        let client_pol = load_client_policy_os(Some(non_utf8));
+        assert!(matches!(client_pol, ClientPolicyState::Invalid(_)));
+        assert_eq!(
+            authorize_tool(
+                &client_pol,
+                &cc("memory-mirror"),
+                Some("ingest"),
+                Some(&json!({"document": "x", "dataset": "file-memory"}))
+            ),
+            Err(POLICY_DENIED_MESSAGE)
+        );
+        assert_eq!(load_client_policy_os(None), ClientPolicyState::Unset);
+
+        let sess_pol = load_session_scope_policy_os(Some(non_utf8));
+        assert!(matches!(sess_pol, SessionScopePolicy::DenyAll(_)));
+        assert_eq!(
+            authorize_session_scope(&sess_pol, &human(), "sessions:read"),
+            None
         );
     }
 }
