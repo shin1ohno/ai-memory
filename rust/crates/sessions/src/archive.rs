@@ -214,7 +214,7 @@ fn check_status(status: reqwest::StatusCode, what: &str) -> Result<(), ArchiveEr
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(ArchiveError::NotFound);
     }
-    if status.as_u16() >= 400 {
+    if !status.is_success() {
         return Err(ArchiveError::Unavailable(format!(
             "{what}: storage answered {}",
             status.as_u16()
@@ -249,10 +249,18 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-#[derive(Debug)]
 struct CachedToken {
     token: String,
     expires_at: Option<Instant>,
+}
+
+impl std::fmt::Debug for CachedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedToken")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -280,13 +288,25 @@ struct GcsListItem {
 }
 
 /// Google Cloud Storage JSON API backend with GCE metadata-server token caching.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GCSBackend {
     bucket: String,
     api_base: String,
     metadata_url: String,
     client: reqwest::Client,
     token_cache: Arc<Mutex<CachedToken>>,
+}
+
+impl std::fmt::Debug for GCSBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GCSBackend")
+            .field("bucket", &self.bucket)
+            .field("api_base", &self.api_base)
+            .field("metadata_url", &self.metadata_url)
+            .field("client", &self.client)
+            .field("token_cache", &"<redacted>")
+            .finish()
+    }
 }
 
 impl GCSBackend {
@@ -342,8 +362,9 @@ impl GCSBackend {
                 .map_err(|_| ArchiveError::Unavailable("metadata token unavailable".to_string()))?;
             let parsed: MetadataTokenResponse = serde_json::from_slice(&body)
                 .map_err(|_| ArchiveError::Unavailable("metadata token unavailable".to_string()))?;
+            const MAX_TOKEN_TTL_SECS: f64 = 24.0 * 60.0 * 60.0;
             let ttl = if parsed.expires_in.is_finite() && parsed.expires_in > 0.0 {
-                Duration::from_secs_f64(parsed.expires_in)
+                Duration::from_secs_f64(parsed.expires_in.min(MAX_TOKEN_TTL_SECS))
             } else {
                 Duration::ZERO
             };
@@ -456,7 +477,7 @@ impl ObjectStore for GCSBackend {
 }
 
 /// S3 REST API (virtual-hosted style) signed with SigV4.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct S3Backend {
     bucket: String,
     region: String,
@@ -465,6 +486,20 @@ pub struct S3Backend {
     access_key: String,
     secret_key: String,
     client: reqwest::Client,
+}
+
+impl std::fmt::Debug for S3Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Backend")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("host", &self.host)
+            .field("endpoint", &self.endpoint)
+            .field("access_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .field("client", &self.client)
+            .finish()
+    }
 }
 
 impl S3Backend {
@@ -612,14 +647,30 @@ impl ObjectStore for S3Backend {
                 .map_err(|_| ArchiveError::Unavailable("list: reqwest error".to_string()))?;
             let xml = std::str::from_utf8(&bytes)
                 .map_err(|_| ArchiveError::Unavailable("list: invalid utf8 xml".to_string()))?;
+            if !has_list_bucket_result_element(xml) {
+                return Err(ArchiveError::Unavailable("list: invalid xml".to_string()));
+            }
             names.extend(extract_xml_tag_values(xml, "Key"));
             let next = extract_xml_tag_values(xml, "NextContinuationToken");
-            match next.into_iter().find(|s| !s.is_empty()) {
+            let next_token = next.into_iter().find(|s| !s.is_empty());
+            let truncated = extract_xml_tag_values(xml, "IsTruncated")
+                .into_iter()
+                .any(|v| v.trim().eq_ignore_ascii_case("true"));
+            match next_token {
                 Some(t) => token = t,
+                None if truncated => {
+                    return Err(ArchiveError::Unavailable(
+                        "list: truncated response without continuation token".to_string(),
+                    ));
+                }
                 None => return Ok(names),
             }
         }
     }
+}
+
+fn has_list_bucket_result_element(xml: &str) -> bool {
+    !extract_xml_tag_values(xml, "ListBucketResult").is_empty()
 }
 
 /// Extract text values for XML elements whose local name matches `tag`,
@@ -811,7 +862,8 @@ impl EnvArchiveConfig {
     fn build_http_client(env: &Env) -> Result<reqwest::Client, ArchiveConfigError> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT);
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
 
         let cert_path = env
             .get("SSL_CERT_FILE")
@@ -1433,5 +1485,173 @@ mod tests {
             build_tool_results_tar(&[("../bad", b"x")]),
             Err(ArchiveError::InvalidName(_))
         ));
+    }
+
+    #[test]
+    fn debug_redacts_secrets_and_tokens() {
+        block_on(async {
+            let s3 = S3Backend::new(
+                "bkt",
+                "ap-northeast-1",
+                "AKID_SECRET_TEST",
+                "SK_SECRET_TEST",
+                reqwest::Client::new(),
+            );
+            let s3_dbg = format!("{s3:?}");
+            assert!(!s3_dbg.contains("AKID_SECRET_TEST"), "leaked ak: {s3_dbg}");
+            assert!(!s3_dbg.contains("SK_SECRET_TEST"), "leaked sk: {s3_dbg}");
+
+            let meta_url = spawn_fake_http(move |_m, _t, _h, _b| {
+                (
+                    200,
+                    "application/json",
+                    br#"{"access_token":"tok-secret-value","expires_in":300}"#.to_vec(),
+                )
+            })
+            .await;
+            let api_base =
+                spawn_fake_http(move |_m, _t, _h, _b| (200, "application/json", b"{}".to_vec()))
+                    .await;
+            let gcs = GCSBackend::with_endpoints("bkt", reqwest::Client::new(), api_base, meta_url);
+            gcs.put("sessions/h/k/1", b"x").await.unwrap();
+            let gcs_dbg = format!("{gcs:?}");
+            assert!(
+                !gcs_dbg.contains("tok-secret-value"),
+                "leaked token: {gcs_dbg}"
+            );
+        });
+    }
+
+    #[test]
+    fn redirect_3xx_and_failed_put_and_s3_errors_are_unavailable() {
+        block_on(async {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+
+            let redir_ep =
+                spawn_fake_http(move |_m, _t, _h, _b| (302, "text/plain", Vec::new())).await;
+            let s3_redir =
+                S3Backend::with_endpoint("bkt", "us-east-1", "ak", "sk", client.clone(), &redir_ep);
+            assert!(matches!(
+                s3_redir.put("sessions/h/k/1", b"x").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+            assert!(matches!(
+                s3_redir.list("sessions/h/k/").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+
+            let meta_url = spawn_fake_http(move |_m, _t, _h, _b| {
+                (
+                    200,
+                    "application/json",
+                    br#"{"access_token":"tok","expires_in":999999}"#.to_vec(),
+                )
+            })
+            .await;
+            let gcs_redir = GCSBackend::with_endpoints("bkt", client.clone(), &redir_ep, &meta_url);
+            assert!(matches!(
+                gcs_redir.put("sessions/h/k/1", b"x").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+            assert!(matches!(
+                gcs_redir.list("sessions/h/k/").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+
+            let err500_ep =
+                spawn_fake_http(move |_m, _t, _h, _b| (500, "text/plain", Vec::new())).await;
+            let s3_500 = S3Backend::with_endpoint(
+                "bkt",
+                "us-east-1",
+                "ak",
+                "sk",
+                client.clone(),
+                &err500_ep,
+            );
+            assert!(matches!(
+                s3_500.put("sessions/h/k/1", b"x").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+            assert!(matches!(
+                s3_500.get("sessions/h/k/1").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+
+            let gcs_500 = GCSBackend::with_endpoints("bkt", client.clone(), &err500_ep, &meta_url);
+            assert!(matches!(
+                gcs_500.put("sessions/h/k/1", b"x").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+
+            let err403_ep =
+                spawn_fake_http(move |_m, _t, _h, _b| (403, "text/plain", Vec::new())).await;
+            let s3_403 =
+                S3Backend::with_endpoint("bkt", "us-east-1", "ak", "sk", client, &err403_ep);
+            assert!(matches!(
+                s3_403.get("sessions/h/k/1").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn s3_list_rejects_bad_xml_and_truncated_without_token_and_checks_prefix() {
+        block_on(async {
+            let mode = Arc::new(AtomicUsize::new(0));
+            let mode_c = Arc::clone(&mode);
+            let ep = spawn_fake_http(move |_m, target, _h, _b| {
+                assert!(target.contains("list-type=2"));
+                assert!(target.contains("prefix=sessions%2Fh%2Fk%2F"));
+                match mode_c.load(Ordering::SeqCst) {
+                    0 => (200, "application/xml", b"<NotListBucket/>".to_vec()),
+                    1 => (
+                        200,
+                        "application/xml",
+                        b"<ListBucketResult><Contents><Key>a</Key></Contents>".to_vec(),
+                    ),
+                    _ => (
+                        200,
+                        "application/xml",
+                        b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
+                            .to_vec(),
+                    ),
+                }
+            })
+            .await;
+            let s3 = S3Backend::with_endpoint(
+                "bkt",
+                "us-east-1",
+                "ak",
+                "sk",
+                reqwest::Client::new(),
+                ep,
+            );
+
+            assert!(matches!(
+                s3.list("sessions/h/k/").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+            mode.store(1, Ordering::SeqCst);
+            assert!(matches!(
+                s3.list("sessions/h/k/").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+            mode.store(2, Ordering::SeqCst);
+            assert!(matches!(
+                s3.list("sessions/h/k/").await,
+                Err(ArchiveError::Unavailable(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn s3_object_path_preserves_percent_and_encodes_space_plus() {
+        assert_eq!(
+            S3Backend::object_path("sessions/a%20b c+d"),
+            "/sessions/a%20b%20c%2Bd"
+        );
     }
 }
