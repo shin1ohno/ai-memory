@@ -2,6 +2,7 @@
 Description=memory-mcp v2 OIDC-JWT auth proxy (Python L1 standby, memory-v2 namespace)
 After=memory-mcp-v2.service network-online.target
 Wants=memory-mcp-v2.service network-online.target
+Conflicts=memory-v2-proxy.service
 
 [Service]
 Type=simple
