@@ -2,6 +2,7 @@
 //!
 //! Owner: `S-A2`.
 
+use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
@@ -39,13 +40,25 @@ impl EmbeddingProvider {
 }
 
 /// Configuration for [`VoyageClient`], read from environment variables (`C-EMB-1`, `C-OPS-2`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EmbeddingConfig {
     pub api_key: String,
     pub endpoint: String,
     pub model: String,
     pub provider: EmbeddingProvider,
     pub dimensions: usize,
+}
+
+impl fmt::Debug for EmbeddingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmbeddingConfig")
+            .field("api_key", &"[REDACTED]")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("provider", &self.provider)
+            .field("dimensions", &self.dimensions)
+            .finish()
+    }
 }
 
 impl EmbeddingConfig {
@@ -468,5 +481,12 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].body["input"].as_array().unwrap().len(), 128);
         assert_eq!(calls[1].body["input"].as_array().unwrap().len(), 17);
+    }
+
+    #[test]
+    fn embedding_config_debug_redacts_api_key() {
+        let cfg = test_config(EmbeddingProvider::Voyage);
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("test-key"), "api_key leaked in Debug: {dbg}");
     }
 }

@@ -82,7 +82,7 @@ pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
-static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W_]+").unwrap());
+static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{L}\p{N}]+").unwrap());
 
 fn words(value: &str) -> HashSet<String> {
     let lower = value.to_lowercase();
@@ -133,24 +133,31 @@ pub struct MemoryLabels {
 }
 
 impl MemoryLabels {
-    /// Extract `tags`, `dataset`, `doc_key` from an ES `_source` JSON object.
+    /// Extract `tags`, `dataset`, `doc_key` from an ES `_source` JSON object,
+    /// stringifying non-string values to match Python `str(...)` (`rerank.py:64-76`).
     pub fn from_source(source: &Value) -> Self {
+        fn value_to_opt_string(v: Option<&Value>) -> Option<String> {
+            match v {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(other) => Some(other.to_string()),
+            }
+        }
+
         let tags = match source.get("tags") {
             Some(Value::Array(arr)) => arr
                 .iter()
-                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
                 .collect(),
             Some(Value::String(s)) => vec![s.clone()],
-            _ => Vec::new(),
+            None | Some(Value::Null) => Vec::new(),
+            Some(other) => vec![other.to_string()],
         };
-        let dataset = source
-            .get("dataset")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
-        let doc_key = source
-            .get("doc_key")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
+        let dataset = value_to_opt_string(source.get("dataset"));
+        let doc_key = value_to_opt_string(source.get("doc_key"));
         MemoryLabels {
             tags,
             dataset,
@@ -408,6 +415,35 @@ mod tests {
         assert!(egress_allowed(std::slice::from_ref(&clean), &personal));
         assert!(!egress_allowed(&[clean.clone(), work_tag], &personal));
         assert!(!egress_allowed(&[custom_marker], &personal));
+    }
+
+    #[test]
+    fn egress_guard_matches_python_word_splitting_and_non_string_labels() {
+        let personal = EgressConfig {
+            data_class: Some("personal".to_owned()),
+            work_data_markers: None,
+        };
+        // Full-width underscore U+FF3F, combining acute U+0301, and ZWJ U+200D must split "work" off.
+        for s in ["work\u{FF3F}foo", "work\u{0301}foo", "work\u{200D}foo"] {
+            let lbl = MemoryLabels::from_source(&json!({"tags": [s]}));
+            assert!(
+                !egress_allowed(&[lbl], &personal),
+                "expected work-sensitive for {s:?}"
+            );
+        }
+        // Non-string dataset, doc_key, and nested tags are stringified and checked.
+        let nested = MemoryLabels::from_source(&json!({
+            "tags": [["work", 1]],
+            "dataset": 123,
+            "doc_key": {"k": "ok"}
+        }));
+        assert!(!egress_allowed(&[nested], &personal));
+
+        let non_str_ds = MemoryLabels::from_source(&json!({
+            "tags": "work",
+            "dataset": 42
+        }));
+        assert!(!egress_allowed(&[non_str_ds], &personal));
     }
 
     #[test]

@@ -342,6 +342,55 @@ fn now_iso() -> String {
     format_iso_utc(now_unix_secs() as i64)
 }
 
+fn extract_tags(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Null => None,
+                other => Some(other.to_string()),
+            })
+            .collect(),
+        Some(Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn audit_token(value: Option<&str>) -> String {
+    let Some(s) = value.filter(|s| !s.is_empty()) else {
+        return "-".to_owned();
+    };
+    let mut sanitized = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | ':' | '/' | '-') {
+            sanitized.push(c);
+        } else {
+            sanitized.push('?');
+        }
+    }
+    if sanitized.chars().count() <= 64 {
+        sanitized
+    } else {
+        let prefix: String = sanitized.chars().take(64).collect();
+        format!("{prefix}...")
+    }
+}
+
+fn audit_policy_deny(tool: &str, client: &str, dataset: Option<&str>) {
+    eprintln!(
+        "AUDIT deny tool={} client={} dataset={}",
+        audit_token(Some(tool)),
+        audit_token(Some(client)),
+        audit_token(dataset),
+    );
+}
+
+fn audit_supersede(target_id: &str, agent: &str, grant: Option<Grant>) {
+    let grant_str = grant.map(Grant::as_str).unwrap_or("none");
+    eprintln!("AUDIT supersede id={target_id} by={agent} grant={grant_str}");
+}
+
 // --------------------------------------------------------------------------- //
 // Index definitions & startup (C-ES-1, C-ES-5)
 // --------------------------------------------------------------------------- //
@@ -982,15 +1031,7 @@ pub async fn recall<E: EsBackend, M: Embedder, C: ClaudeClient>(
         .map(|c| {
             let src = &c.source;
             let did = doc_id(&c.id, src);
-            let tags = src
-                .get("tags")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let tags = extract_tags(src.get("tags"));
             RecallHit {
                 id: c.id,
                 doc_id: did,
@@ -1125,15 +1166,7 @@ pub async fn remember_fact<E: EsBackend, M: Embedder, C: ClaudeClient>(
     let res = es_call(es, config, search_req).await?;
     let hits = extract_hits(&res);
     if let Some((existing_id, src)) = hits.into_iter().next() {
-        let have: HashSet<String> = src
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let have: HashSet<String> = extract_tags(src.get("tags")).into_iter().collect();
         let mut seen = HashSet::new();
         let mut missing = Vec::new();
         for t in tags.unwrap_or(&[]) {
@@ -1224,6 +1257,7 @@ pub enum IngestPlan {
 /// Decide inline vs background ingest (`INGEST_JOB_THRESHOLD = 40`, `es_backend.py:787`).
 pub fn plan_ingest(document: &str, doc_key: Option<&str>, background: bool) -> IngestPlan {
     let key = doc_key
+        .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| content_hash(document));
     let chunks = chunk_text(document, CHUNK_SIZE, CHUNK_OVERLAP);
@@ -1271,13 +1305,7 @@ async fn prior_doc_tags<E: EsBackend>(
     Ok(hits
         .into_iter()
         .next()
-        .and_then(|(_, src)| {
-            src.get("tags").and_then(|v| v.as_array()).map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                    .collect()
-            })
-        })
+        .map(|(_, src)| extract_tags(src.get("tags")))
         .unwrap_or_default())
 }
 
@@ -1613,6 +1641,7 @@ pub async fn supersede<E: EsBackend>(
             if hit.index != config.knowledge_index
                 || !target_ds.is_some_and(|ds| allowed.contains(ds))
             {
+                audit_policy_deny("forget", agent, target_ds);
                 return Err(BackendError::PolicyDenied);
             }
         }
@@ -1622,9 +1651,9 @@ pub async fn supersede<E: EsBackend>(
             .and_then(|v| v.as_str());
         let target_agent = prov.and_then(|p| p.get("agent")).and_then(|v| v.as_str());
         if !authorize_supersede(grant, agent, target_sc, target_agent) {
+            let grant_str = grant.map(Grant::as_str).unwrap_or("none");
             return Err(BackendError::Authz(format!(
-                "grant={:?} agent={agent} not permitted to forget id={doc_id}",
-                grant.map(Grant::as_str)
+                "grant={grant_str} agent={agent} not permitted to forget id={doc_id}"
             )));
         }
 
@@ -1644,6 +1673,7 @@ pub async fn supersede<E: EsBackend>(
             mark_superseded(es, config, &hit.index, doc_id, FORGET_SENTINEL, &now).await?;
             1
         };
+        audit_supersede(doc_id, agent, grant);
         return Ok(count);
     }
 
@@ -1654,6 +1684,7 @@ pub async fn supersede<E: EsBackend>(
         if let Some(allowed) = allowed_datasets
             && !allowed.contains(ds)
         {
+            audit_policy_deny("forget", agent, Some(ds));
             return Err(BackendError::PolicyDenied);
         }
         let mut must = vec![
@@ -1663,6 +1694,38 @@ pub async fn supersede<E: EsBackend>(
         if grant == Some(Grant::ClientCredentials) {
             must.push(json!({"term": {"provenance.agent": agent}}));
         }
+        // C-MCP-8: apply authorize_supersede to every matching chunk; refuse the whole call if any is denied.
+        let check_body = json!({
+            "size": DOC_CHUNK_FETCH_LIMIT,
+            "_source": ["provenance"],
+            "query": {
+                "bool": {
+                    "must": must,
+                    "must_not": [{"exists": {"field": "superseded_by"}}]
+                }
+            }
+        });
+        let check_req =
+            EsRequest::new(Method::Post, format!("/{}/_search", config.knowledge_index))
+                .json(check_body);
+        let check_res = es_call(es, config, check_req).await?;
+        let matching = extract_hits(&check_res);
+        for (_, src) in &matching {
+            let prov = src.get("provenance");
+            let target_sc = prov
+                .and_then(|p| p.get("source_class"))
+                .and_then(|v| v.as_str());
+            let target_agent = prov.and_then(|p| p.get("agent")).and_then(|v| v.as_str());
+            if !authorize_supersede(grant, agent, target_sc, target_agent) {
+                audit_policy_deny("forget", agent, Some(ds));
+                return Err(BackendError::PolicyDenied);
+            }
+        }
+        if matching.is_empty() {
+            audit_supersede(&format!("dataset={ds},doc_key={dk}"), agent, grant);
+            return Ok(0);
+        }
+
         let body = json!({
             "query": {
                 "bool": {
@@ -1684,6 +1747,7 @@ pub async fn supersede<E: EsBackend>(
         .query("conflicts", "proceed")
         .json(body);
         let res = es_call(es, config, req).await?;
+        audit_supersede(&format!("dataset={ds},doc_key={dk}"), agent, grant);
         return Ok(res.get("updated").and_then(|v| v.as_u64()).unwrap_or(0));
     }
 
@@ -1714,9 +1778,9 @@ pub async fn revise<E: EsBackend, M: Embedder, C: ClaudeClient>(
         .and_then(|p| p.get("agent"))
         .and_then(|v| v.as_str());
     if !authorize_supersede(grant, agent, target_sc, target_agent) {
+        let grant_str = grant.map(Grant::as_str).unwrap_or("none");
         return Err(BackendError::Authz(format!(
-            "grant={:?} agent={agent} not permitted to revise id={id}",
-            grant.map(Grant::as_str)
+            "grant={grant_str} agent={agent} not permitted to revise id={id}"
         )));
     }
 
@@ -1725,27 +1789,20 @@ pub async fn revise<E: EsBackend, M: Embedder, C: ClaudeClient>(
     prov.entry("written_at".to_owned())
         .or_insert_with(|| Value::String(now.clone()));
 
-    let old_tags: Vec<String> = hit
-        .source
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let old_tags: Vec<String> = extract_tags(hit.source.get("tags"));
 
     if hit.index == config.knowledge_index {
         let dataset = hit
             .source
             .get("dataset")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("notes");
         let doc_key = hit
             .source
             .get("doc_key")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| content_hash(content));
         let new_doc_id = uuid4_hex();
@@ -1775,6 +1832,7 @@ pub async fn revise<E: EsBackend, M: Embedder, C: ClaudeClient>(
         } else {
             mark_superseded(es, config, &hit.index, id, &new_doc_id, &now).await?;
         }
+        audit_supersede(id, agent, grant);
         return Ok(new_doc_id);
     }
 
@@ -1828,6 +1886,7 @@ pub async fn revise<E: EsBackend, M: Embedder, C: ClaudeClient>(
         .unwrap_or("")
         .to_owned();
     mark_superseded(es, config, &hit.index, id, &new_id, &now).await?;
+    audit_supersede(id, agent, grant);
     Ok(new_id)
 }
 
@@ -2450,6 +2509,189 @@ mod tests {
             None,
         ))
         .unwrap_err();
-        assert!(matches!(err, BackendError::Authz(_)));
+        assert_eq!(
+            err.to_string(),
+            "grant=client_credentials agent=memory-keeper not permitted to forget id=f1"
+        );
+    }
+
+    #[test]
+    fn scalar_tags_preserved_in_prior_doc_tags_and_revise() {
+        let es = QueueEs::new(vec![ok_resp(json!({
+            "hits": {
+                "hits": [{
+                    "_id": "k1",
+                    "_source": {"tags": "work"}
+                }]
+            }
+        }))]);
+        let cfg = EsConfig::default();
+        let tags = now(prior_doc_tags(&es, &cfg, "notes", "k")).unwrap();
+        assert_eq!(tags, vec!["work".to_owned()]);
+    }
+
+    #[test]
+    fn empty_doc_key_is_content_hashed_in_plan_ingest() {
+        let plan = plan_ingest("hello world", Some(""), true);
+        match plan {
+            IngestPlan::Inline { doc_key, .. } => {
+                assert_eq!(doc_key, content_hash("hello world"));
+            }
+            _ => panic!("expected inline plan"),
+        }
+    }
+
+    #[test]
+    fn supersede_by_dataset_doc_key_refuses_if_any_chunk_denied() {
+        let es = QueueEs::new(vec![ok_resp(json!({
+            "hits": {
+                "hits": [{
+                    "_id": "c1",
+                    "_source": {
+                        "provenance": {"agent": "alice", "source_class": "user-stated"}
+                    }
+                }]
+            }
+        }))]);
+        let cfg = EsConfig::default();
+        let err = now(supersede(
+            &es,
+            &cfg,
+            None,
+            Some("notes"),
+            Some("k1"),
+            Some(Grant::ClientCredentials),
+            "alice",
+            None,
+        ))
+        .unwrap_err();
+        assert_eq!(err, BackendError::PolicyDenied);
+        assert_eq!(es.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn enrich_egress_blocks_dataset_doc_key_revise_and_inherited_work_tags() {
+        let mut cfg = EsConfig {
+            claude_enrich: true,
+            enrich: EnrichConfig {
+                egress: crate::rerank::EgressConfig {
+                    data_class: Some("personal".to_owned()),
+                    work_data_markers: None,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let emb = StubEmbedder::ok();
+        let claude = StubClaude(Ok(json!({
+            "tags": ["t"],
+            "summary": "s",
+            "context_header": "h"
+        })));
+
+        // dataset="work-notes" -> no enrichment
+        let es_ds = QueueEs::new(vec![
+            ok_resp(json!({"items": [], "errors": false})),
+            ok_resp(json!({"updated": 0})),
+        ]);
+        now(ingest_chunks(
+            &es_ds,
+            &emb,
+            Some(&claude),
+            &cfg,
+            &["doc".into()],
+            "work-notes",
+            "k",
+            "doc1",
+            Map::new(),
+            None,
+            Some(&[]),
+        ))
+        .unwrap();
+        let body = format!("{:?}", es_ds.calls.lock().unwrap()[0].body);
+        assert!(!body.contains("enrichment"));
+
+        // doc_key="h/-home-work-repo/n" -> no enrichment
+        let es_dk = QueueEs::new(vec![
+            ok_resp(json!({"items": [], "errors": false})),
+            ok_resp(json!({"updated": 0})),
+        ]);
+        now(ingest_chunks(
+            &es_dk,
+            &emb,
+            Some(&claude),
+            &cfg,
+            &["doc".into()],
+            "file-memory",
+            "h/-home-work-repo/n",
+            "doc2",
+            Map::new(),
+            None,
+            Some(&[]),
+        ))
+        .unwrap();
+        let body_dk = format!("{:?}", es_dk.calls.lock().unwrap()[0].body);
+        assert!(!body_dk.contains("enrichment"));
+
+        // inherited scalar work tag -> preserved & no enrichment
+        let es_inh = QueueEs::new(vec![
+            ok_resp(json!({"hits": {"hits": [{"_id": "p", "_source": {"tags": "work"}}]}})),
+            ok_resp(json!({"items": [], "errors": false})),
+            ok_resp(json!({"updated": 0})),
+        ]);
+        now(ingest_chunks(
+            &es_inh,
+            &emb,
+            Some(&claude),
+            &cfg,
+            &["doc".into()],
+            "notes",
+            "k",
+            "doc3",
+            Map::new(),
+            None,
+            None,
+        ))
+        .unwrap();
+        let body_inh = format!("{:?}", es_inh.calls.lock().unwrap()[1].body);
+        assert!(!body_inh.contains("enrichment"));
+        assert!(body_inh.contains("work"));
+
+        // revise fact with work tag -> no enrichment
+        cfg.claude_enrich = true;
+        let es_rev = QueueEs::new(vec![
+            ok_resp(json!({
+                "hits": {
+                    "hits": [{
+                        "_index": "memory-fact",
+                        "_id": "old",
+                        "_source": {
+                            "memory_type": "fact",
+                            "tags": ["work"],
+                            "provenance": {"agent": "me", "source_class": "user-stated"}
+                        }
+                    }]
+                }
+            })),
+            ok_resp(json!({"_id": "new"})),
+            ok_resp(json!({"result": "updated"})),
+        ]);
+        now(revise(
+            &es_rev,
+            &emb,
+            Some(&claude),
+            &cfg,
+            "old",
+            "new text",
+            Map::new(),
+            Some(Grant::AuthorizationCode),
+            "me",
+        ))
+        .unwrap();
+        if let EsBody::Json(ref doc) = es_rev.calls.lock().unwrap()[1].body {
+            assert!(doc.get("enrichment").is_none());
+        } else {
+            panic!("expected JSON body");
+        }
     }
 }
