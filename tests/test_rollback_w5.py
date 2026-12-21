@@ -484,7 +484,7 @@ class TestRollbackL1(unittest.TestCase):
             p = subprocess.run([str(ROLLBACK_L1), "S1"], env=env, capture_output=True, text=True)
             self.assertNotEqual(p.returncode, 0, "systemctl show failure must not be hidden")
 
-    def test_f3_rollback_l1_resets_proxy_wants_and_runs_check_hold_gate(self):
+    def test_f3_proxy_wants_and_check_hold(self):
         """F3: proxy/proxy-py Wants= reset drop-in prevents Conflicts from stopping standby; check-hold decides exit."""
         for stage in ("S0", "S4", "S5"):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as td:
@@ -675,7 +675,7 @@ class TestRollbackL1(unittest.TestCase):
                         "S4 must fail check-hold when Wants= reset drop-in is absent",
                     )
 
-    def test_f5_rollback_l1_prechecks_replacement_and_recovers_on_start_failure(self):
+    def test_f5_precheck_and_prod_recovery(self):
         """F5: verify replacement is loaded before stopping prod; on start failure log and restart prod."""
         for stage, prod_unit, standby_unit in (
             ("S0", "memory-v2-proxy", "memory-v2-proxy-py"),
@@ -707,7 +707,7 @@ class TestRollbackL1(unittest.TestCase):
                 if stage in ("S4", "S5"):
                     self.assertEqual(calls.count("start memory-session-maint.timer"), 1)
 
-    def test_f7_rollback_l1_traps_sigterm_during_wait_and_restores_timer(self):
+    def test_f7_sigterm_restores_timer(self):
         """F7: SIGTERM during wait_listen_8010 restores maint timer and exits non-zero."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -751,7 +751,7 @@ class TestRollbackL1(unittest.TestCase):
                 f"SIGTERM trap did not restore maint timer once: {calls}",
             )
 
-    def test_f8_err_trap_fails_inside_function_without_set_E(self):
+    def test_f8_err_trap_requires_set_E(self):
         """F8 / Finding 14: failures inside functions restore timer with set -E, and FAIL when mutated to omit -E."""
         for label, use_bad_python in (("wait_probe_tool_error", True), ("install_maint_dropin_error", False)):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
@@ -798,7 +798,7 @@ class TestRollbackL1(unittest.TestCase):
                     f"{label}: expected mutation without set -E to miss ERR trap, got {calls_mut}",
                 )
 
-    def test_f12_rollback_l1_gates_test_env_vars_and_probes_http_health(self):
+    def test_f12_test_env_gate_and_health(self):
         """F12: test override env vars are ignored without ROLLBACK_L1_TEST=1; wait probes HTTP /health, not bare TCP."""
         # 1. Without ROLLBACK_L1_TEST=1, SYSTEMCTL override must be ignored
         with tempfile.TemporaryDirectory() as td:
@@ -915,7 +915,7 @@ class TestRollbackL1(unittest.TestCase):
             self.assertNotEqual(p_py.returncode, 0)
             self.assertNotIn("did not listen", p_py.stderr)
 
-    def test_f13_rollback_l1_preserves_prior_maint_timer_active_state(self):
+    def test_f13_preserve_maint_timer_state(self):
         """F13: if maint timer was already inactive before rollback-l1, do not start it on success or failure."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -938,7 +938,7 @@ class TestRollbackL1(unittest.TestCase):
             calls = log_file.read_text(encoding="utf-8").splitlines()
             self.assertNotIn("start memory-session-maint.timer", calls)
 
-    def test_f14_canary_env_example_and_readme_journal_note(self):
+    def test_f14_canary_env_example_readme(self):
         """F14: systemd/rollback/canary.env.example exists and README states Python canary does not write SESSION_WRITE_JOURNAL."""
         self.assertTrue(CANARY_ENV_EXAMPLE.is_file(), f"missing {CANARY_ENV_EXAMPLE}")
         ex_text = CANARY_ENV_EXAMPLE.read_text(encoding="utf-8")
@@ -949,7 +949,7 @@ class TestRollbackL1(unittest.TestCase):
         self.assertIn("SESSION_WRITE_JOURNAL", readme)
         self.assertIn("canary.env.example", readme)
 
-    def test_f15_standby_units_drop_install_and_readme_forbids_enable(self):
+    def test_f15_drop_install_never_enable(self):
         """F15: standby/canary units have no [Install] section and README states never enable standby units."""
         for unit in (V2_PY_UNIT, CANARY_PY_UNIT):
             text = unit.read_text(encoding="utf-8")
@@ -958,7 +958,7 @@ class TestRollbackL1(unittest.TestCase):
         self.assertIn("never", readme)
         self.assertIn("enable", readme)
 
-    def test_f17_readme_lists_all_stages_and_reboot_persistence(self):
+    def test_f17_readme_stages_reboot(self):
         """F17 / Finding 14-15: README lists every stage name S0..S5 and explains reboot non-persistence."""
         self.assertTrue(ROLLBACK_README.is_file(), f"missing {ROLLBACK_README}")
         raw = ROLLBACK_README.read_text(encoding="utf-8")
@@ -1132,7 +1132,7 @@ class TestCanaryUnitsAndIsolation(unittest.TestCase):
             )
             self.assertEqual(p_jok.returncode, 0, p_jok.stdout)
 
-    def test_f11_check_canary_env_fails_on_unreadable_or_keyless_prod_secret_file(self):
+    def test_f11_prod_secret_file_errors(self):
         """F11: check-canary-env must fail when --prod-secret-file is unreadable or lacks PROXY_SHARED_SECRET."""
         valid_env = {
             "FACT_INDEX": "rust-canary-fact",
@@ -1178,7 +1178,7 @@ class TestCanaryUnitsAndIsolation(unittest.TestCase):
             )
             self.assertEqual(p_ok.returncode, 0, p_ok.stdout)
 
-    def test_f4_v2_py_unit_requires_embedding_v4_under_systemd_precedence(self):
+    def test_f4_v2_py_v4_env_precedence(self):
         """F4 / Finding 1: memory-mcp-v2-py.service requires embedding-v4.env (no '-') and verifies v4 env under systemd precedence."""
         _, env_files, exec_pre = _parse_unit_directives(V2_PY_UNIT)
         v4_entries = [(opt, p) for opt, p in env_files if p == "/opt/es-memory/embedding-v4.env"]
@@ -1244,7 +1244,7 @@ class TestCanaryUnitsAndIsolation(unittest.TestCase):
 
 
 class TestVerifySessions(unittest.TestCase):
-    def test_f2_mark_cut_and_list_writes_require_single_shard(self):
+    def test_f2_single_shard_required(self):
         """F2: mark-cut and list-writes must query GET <index>/_settings and refuse unless number_of_shards == 1."""
         shards_state = {"n": "3"}
 
@@ -1636,7 +1636,7 @@ class TestVerifySessions(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    def test_f1_check_source_counts_skipped_and_fails_on_empty_or_all_skipped(self):
+    def test_f1_check_source_skip_empty(self):
         """F1: check-source reports skipped count and exits 1 when checked==0 unless --allow-empty."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1786,7 +1786,7 @@ class TestVerifySessions(unittest.TestCase):
             self.assertEqual(out_p["checked"], 1)
             self.assertEqual(out_p["skipped"], 1)
 
-    def test_f9_check_source_reports_masked_sha_checked_and_fails_when_skipped(self):
+    def test_f9_masked_sha_checked_gate(self):
         """F9: check-source emits masked_sha_checked + skip reason, fails when skipped unless --allow-unmasked."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1894,7 +1894,7 @@ class TestVerifySessions(unittest.TestCase):
             self.assertEqual(len(out_r["sha256_mismatches"]), 1)
             self.assertEqual(out_r["sha256_mismatches"][0]["name"], "t1.txt")
 
-    def test_f10_check_source_flags_missing_subagent_state_and_blob_raw_sha_failures(self):
+    def test_f10_subagent_and_blob_raw_sha(self):
         """F10: subagent without state.json entry and blobs with missing file or raw sha mismatch fail."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -2367,7 +2367,7 @@ class TestVerifySessions(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_f17_check_hold_verifies_full_l1_state_and_every_negative_control(self):
+    def test_f17_check_hold_negatives(self):
         """F17 / Finding 12: check-hold happy path plus one negative test per check."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -2499,7 +2499,7 @@ class TestVerifySessions(unittest.TestCase):
             )
             self.assertNotEqual(subprocess.run(cmd, env=h["env"], capture_output=True, text=True).returncode, 0)
 
-    def test_f6_self_check_lock_probe_never_calls_ingest_and_handles_missing_mode(self):
+    def test_f6_self_check_lock_probe(self):
         """F6 / Finding 13: self-check never calls ccs ingest; requires lock marker or reports not_tested."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
