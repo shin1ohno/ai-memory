@@ -2,7 +2,11 @@
 # L1 rollback for ai-memory W3-W5 cutover stages (S0, S1, S1T, S2R, S2, S3, S4, S5).
 # Deployed to /opt/es-memory/rollback/l1 on CT 119. Idempotent per stage.
 # Never kills an in-flight memory-session-maint.service run.
-set -euo pipefail
+#
+# NOTE: L1 state lives under /run/systemd/system and runtime unit stops, so it
+# does NOT persist across a CT 119 reboot. Complete L2 the same day; if CT 119
+# reboots before L2, re-run this script for the active cutover stage.
+set -eEuo pipefail
 
 ROLLBACK_DIR="${ROLLBACK_DIR:-/opt/es-memory/rollback}"
 RUN_SYSTEMD_DIR="${RUN_SYSTEMD_DIR:-/run/systemd/system}"
@@ -22,15 +26,22 @@ stage=$1
 
 restore_timer_on_error() {
   if [ "$TIMER_STOPPED" -eq 1 ]; then
+    TIMER_STOPPED=0
     "$SYSTEMCTL" start memory-session-maint.timer || true
   fi
 }
 trap restore_timer_on_error ERR
 
-stop_quiet() {
-  local unit
+# Tolerate units that are not loaded on this host (LoadState=not-found), while
+# propagating real systemctl / stop failures instead of hiding them.
+stop_if_loaded() {
+  local unit load_state
   for unit in "$@"; do
-    "$SYSTEMCTL" stop "$unit" 2>/dev/null || true
+    load_state="$("$SYSTEMCTL" show -p LoadState --value "$unit")"
+    if [ "$load_state" = "not-found" ]; then
+      continue
+    fi
+    "$SYSTEMCTL" stop "$unit"
   done
 }
 
@@ -64,19 +75,19 @@ wait_listen_8010() {
 
 case "$stage" in
   S0)
-    stop_quiet memory-v2-proxy
+    stop_if_loaded memory-v2-proxy
     "$SYSTEMCTL" start memory-v2-proxy-py
     ;;
   S1|S1T)
-    stop_quiet memory-v2-proxy-rs memory-mcp-rs memory-mcp-canary-rs memory-mcp-canary-py
-    stop_quiet memory-v2-proxy
-    "$SYSTEMCTL" start memory-v2-proxy-py
+    # Plan section 4: S1/S1T stops only shadow/canary units. If production
+    # proxy (:8767) is itself at fault, run `rollback-l1 S0` explicitly.
+    stop_if_loaded memory-v2-proxy-rs memory-mcp-rs memory-mcp-canary-rs memory-mcp-canary-py
     ;;
   S2R)
     install_proxy_dropin
     "$SYSTEMCTL" daemon-reload
     "$SYSTEMCTL" restart memory-v2-proxy
-    stop_quiet memory-mcp-rs
+    stop_if_loaded memory-mcp-rs
     ;;
   S2|S3)
     "$SYSTEMCTL" stop memory-session-maint.timer
@@ -85,7 +96,7 @@ case "$stage" in
     install_maint_dropin
     "$SYSTEMCTL" daemon-reload
     "$SYSTEMCTL" restart memory-v2-proxy
-    stop_quiet memory-mcp-rs
+    stop_if_loaded memory-mcp-rs
     "$SYSTEMCTL" start memory-session-maint.timer
     TIMER_STOPPED=0
     ;;
@@ -95,11 +106,11 @@ case "$stage" in
     install_proxy_dropin
     install_maint_dropin
     "$SYSTEMCTL" daemon-reload
-    stop_quiet memory-mcp-v2
+    stop_if_loaded memory-mcp-v2
     "$SYSTEMCTL" start memory-mcp-v2-py
     wait_listen_8010
     "$SYSTEMCTL" restart memory-v2-proxy
-    stop_quiet memory-mcp-rs
+    stop_if_loaded memory-mcp-rs
     "$SYSTEMCTL" start memory-session-maint.timer
     TIMER_STOPPED=0
     ;;
@@ -108,7 +119,7 @@ case "$stage" in
     TIMER_STOPPED=1
     install_maint_dropin
     "$SYSTEMCTL" daemon-reload
-    stop_quiet memory-mcp-v2
+    stop_if_loaded memory-mcp-v2
     "$SYSTEMCTL" start memory-mcp-v2-py
     wait_listen_8010
     "$SYSTEMCTL" start memory-session-maint.timer
