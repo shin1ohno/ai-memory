@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# L1 rollback for ai-memory W3-W5 cutover stages (S0, S1, S1T, S2R, S2, S3, S4, S5).
+# Deployed to /opt/es-memory/rollback/l1 on CT 119. Idempotent per stage.
+# Never kills an in-flight memory-session-maint.service run.
+#
+# NOTE: L1 state lives under /run/systemd/system and runtime unit stops, so it
+# does NOT persist across a CT 119 reboot. Complete L2 the same day; if CT 119
+# reboots before L2, re-run this script for the active cutover stage.
+set -eEuo pipefail
+
+# Gate all test overrides behind explicit ROLLBACK_L1_TEST=1 so production runs
+# ignore caller environment variables. verify-sessions honours its own overrides
+# (SYSTEMCTL, LSLOCKS, SS, PROC_ROOT, VENV_PYTHON) only with VERIFY_SESSIONS_TEST=1,
+# and check-hold is the exit gate, so the production branch removes all six from
+# the environment it passes on.
+if [ "${ROLLBACK_L1_TEST:-0}" = "1" ]; then
+  ROLLBACK_DIR="${ROLLBACK_DIR:-/opt/es-memory/rollback}"
+  RUN_SYSTEMD_DIR="${RUN_SYSTEMD_DIR:-/run/systemd/system}"
+  SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+  VERIFY_SESSIONS="${VERIFY_SESSIONS:-/opt/es-memory/rollback/verify-sessions}"
+  WAIT_PORT_HOST="${WAIT_PORT_HOST:-127.0.0.1}"
+  WAIT_PORT="${WAIT_PORT:-8010}"
+  WAIT_TIMEOUT="${WAIT_TIMEOUT:-30}"
+  SKIP_WAIT_8010="${SKIP_WAIT_8010:-}"
+  PYTHON_BIN="${PYTHON_BIN:-python3}"
+  export VERIFY_SESSIONS_TEST=1
+else
+  unset SYSTEMCTL LSLOCKS SS PROC_ROOT VENV_PYTHON VERIFY_SESSIONS_TEST
+  ROLLBACK_DIR="/opt/es-memory/rollback"
+  RUN_SYSTEMD_DIR="/run/systemd/system"
+  SYSTEMCTL="systemctl"
+  VERIFY_SESSIONS="/opt/es-memory/rollback/verify-sessions"
+  WAIT_PORT_HOST="127.0.0.1"
+  WAIT_PORT="8010"
+  WAIT_TIMEOUT="30"
+  SKIP_WAIT_8010=""
+  PYTHON_BIN="python3"
+fi
+
+TIMER_WAS_ACTIVE=0
+
+usage() {
+  echo "Usage: $0 <S0|S1|S1T|S2R|S2|S3|S4|S5>" >&2
+  exit 2
+}
+
+[ "$#" -eq 1 ] || usage
+stage=$1
+
+restore_timer_on_error() {
+  if [ "$TIMER_WAS_ACTIVE" -eq 1 ]; then
+    TIMER_WAS_ACTIVE=0
+    "$SYSTEMCTL" start memory-session-maint.timer || true
+  fi
+}
+
+trap restore_timer_on_error ERR
+trap 'restore_timer_on_error; exit 130' INT
+trap 'restore_timer_on_error; exit 143' TERM
+trap 'restore_timer_on_error; exit 129' HUP
+
+stop_maint_timer_recording_state() {
+  local rc=0
+  "$SYSTEMCTL" is-active --quiet memory-session-maint.timer || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    TIMER_WAS_ACTIVE=1
+    "$SYSTEMCTL" stop memory-session-maint.timer
+  elif [ "$rc" -eq 3 ]; then
+    TIMER_WAS_ACTIVE=0
+  else
+    echo "ERROR: systemctl is-active memory-session-maint.timer failed (rc=$rc)" >&2
+    return "$rc"
+  fi
+}
+
+restore_maint_timer_if_needed() {
+  if [ "$TIMER_WAS_ACTIVE" -eq 1 ]; then
+    TIMER_WAS_ACTIVE=0
+    "$SYSTEMCTL" start memory-session-maint.timer
+  fi
+}
+
+require_loaded() {
+  local unit="$1" load_state
+  load_state="$("$SYSTEMCTL" show -p LoadState --value "$unit")"
+  if [ "$load_state" = "not-found" ] || [ -z "$load_state" ]; then
+    echo "ERROR: replacement unit $unit is not loaded (LoadState=${load_state:-empty}); refusing to stop production unit" >&2
+    return 1
+  fi
+}
+
+# Tolerate units that are not loaded on this host (LoadState=not-found), while
+# propagating real systemctl / stop failures instead of hiding them.
+stop_if_loaded() {
+  local unit load_state
+  for unit in "$@"; do
+    load_state="$("$SYSTEMCTL" show -p LoadState --value "$unit")"
+    if [ "$load_state" = "not-found" ]; then
+      continue
+    fi
+    "$SYSTEMCTL" stop "$unit"
+  done
+}
+
+# Stop the production unit, start the standby replacement and, when a readiness
+# check is given, wait for it. If the start or the readiness check fails, stop
+# the standby, start the production unit again, report the outcome of that
+# attempt (only after it ran) and fail either way.
+replace_unit() {
+  local prod_unit="$1" standby_unit="$2" ready_check="${3:-}" reason=""
+  stop_if_loaded "$prod_unit"
+  if ! "$SYSTEMCTL" start "$standby_unit"; then
+    reason="start of $standby_unit failed"
+  elif [ -n "$ready_check" ] && ! "$ready_check"; then
+    reason="$standby_unit did not become ready"
+  else
+    return 0
+  fi
+  echo "ERROR: $reason; stopping $standby_unit and restarting $prod_unit" >&2
+  "$SYSTEMCTL" stop "$standby_unit" || true
+  if "$SYSTEMCTL" start "$prod_unit"; then
+    echo "recovery: restarted $prod_unit" >&2
+  else
+    echo "recovery FAILED $prod_unit: production unit is stopped" >&2
+  fi
+  return 1
+}
+
+# Fail before any systemctl call when a drop-in source the stage installs is
+# missing next to this script.
+require_dropin_sources() {
+  local name missing=0
+  for name in "$@"; do
+    if [ ! -f "$ROLLBACK_DIR/$name" ]; then
+      echo "ERROR: missing drop-in source $ROLLBACK_DIR/$name; nothing was stopped" >&2
+      missing=1
+    fi
+  done
+  return "$missing"
+}
+
+install_proxy_dropin() {
+  install -D -m 644 \
+    "$ROLLBACK_DIR/memory-v2-proxy.l1.conf" \
+    "$RUN_SYSTEMD_DIR/memory-v2-proxy.service.d/l1.conf"
+}
+
+install_proxy_wants_dropin() {
+  install -D -m 644 \
+    "$ROLLBACK_DIR/memory-v2-proxy-wants.l1.conf" \
+    "$RUN_SYSTEMD_DIR/memory-v2-proxy.service.d/l1-wants.conf"
+}
+
+install_proxy_py_wants_dropin() {
+  install -D -m 644 \
+    "$ROLLBACK_DIR/memory-v2-proxy-wants.l1.conf" \
+    "$RUN_SYSTEMD_DIR/memory-v2-proxy-py.service.d/l1.conf"
+}
+
+install_maint_dropin() {
+  install -D -m 644 \
+    "$ROLLBACK_DIR/memory-session-maint.py.conf" \
+    "$RUN_SYSTEMD_DIR/memory-session-maint.service.d/l1.conf"
+}
+
+probe_http_health() {
+  "$PYTHON_BIN" - "$WAIT_PORT_HOST" "$WAIT_PORT" <<'PY'
+import http.client
+import sys
+import urllib.error
+import urllib.request
+
+host, port = sys.argv[1], int(sys.argv[2])
+url = f"http://{host}:{port}/health"
+try:
+    with urllib.request.urlopen(url, timeout=1.0) as resp:
+        sys.exit(0 if resp.status == 200 else 10)
+except urllib.error.HTTPError as exc:
+    server = (exc.headers.get("Server") or "").lower() if exc.headers else ""
+    # Real memory-mcp/server.py on :8010 has no /health route and returns 404
+    # from uvicorn once lifespan (ensure_indices + session_manager) is ready.
+    if exc.code == 404 and "uvicorn" in server:
+        sys.exit(0)
+    sys.exit(10)
+except (urllib.error.URLError, http.client.HTTPException, OSError):
+    sys.exit(10)
+PY
+}
+
+wait_listen_8010() {
+  if [ -n "$SKIP_WAIT_8010" ]; then
+    return 0
+  fi
+  local i=0 rc=0
+  while [ "$i" -lt "$WAIT_TIMEOUT" ]; do
+    rc=0
+    probe_http_health || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$rc" -ne 10 ]; then
+      echo "ERROR: health probe command failed (rc=$rc)" >&2
+      return "$rc"
+    fi
+    sleep 1 &
+    wait $!
+    i=$((i + 1))
+  done
+  echo "ERROR: ${WAIT_PORT_HOST}:${WAIT_PORT}/health did not become ready within ${WAIT_TIMEOUT}s" >&2
+  return 1
+}
+
+P_DROPIN=memory-v2-proxy.l1.conf
+WANTS_DROPIN=memory-v2-proxy-wants.l1.conf
+M_DROPIN=memory-session-maint.py.conf
+
+case "$stage" in
+  S0)
+    require_dropin_sources "$WANTS_DROPIN"
+    require_loaded memory-v2-proxy-py
+    install_proxy_py_wants_dropin
+    "$SYSTEMCTL" daemon-reload
+    replace_unit memory-v2-proxy memory-v2-proxy-py
+    "$VERIFY_SESSIONS" check-hold --no-hold-lock --proxy-unit memory-v2-proxy-py
+    ;;
+  S1|S1T)
+    # Plan section 4: S1/S1T stops only shadow/canary units. If production
+    # proxy (:8767) is itself at fault, run `rollback-l1 S0` explicitly.
+    stop_if_loaded memory-v2-proxy-rs memory-mcp-rs memory-mcp-canary-rs memory-mcp-canary-py
+    ;;
+  S2R)
+    require_dropin_sources "$P_DROPIN"
+    install_proxy_dropin
+    "$SYSTEMCTL" daemon-reload
+    "$SYSTEMCTL" restart memory-v2-proxy
+    stop_if_loaded memory-mcp-rs
+    ;;
+  S2|S3)
+    require_dropin_sources "$P_DROPIN" "$M_DROPIN"
+    stop_maint_timer_recording_state
+    install_proxy_dropin
+    install_maint_dropin
+    "$SYSTEMCTL" daemon-reload
+    "$SYSTEMCTL" restart memory-v2-proxy
+    stop_if_loaded memory-mcp-rs
+    restore_maint_timer_if_needed
+    ;;
+  S4)
+    require_dropin_sources "$P_DROPIN" "$M_DROPIN"
+    require_loaded memory-mcp-v2-py
+    stop_maint_timer_recording_state
+    install_proxy_dropin
+    install_maint_dropin
+    "$SYSTEMCTL" daemon-reload
+    replace_unit memory-mcp-v2 memory-mcp-v2-py wait_listen_8010
+    "$SYSTEMCTL" restart memory-v2-proxy
+    stop_if_loaded memory-mcp-rs
+    # check-hold gates the exit before the timer comes back; on failure the
+    # ERR trap restores the timer.
+    "$VERIFY_SESSIONS" check-hold --no-hold-lock
+    restore_maint_timer_if_needed
+    ;;
+  S5)
+    require_dropin_sources "$WANTS_DROPIN" "$M_DROPIN"
+    require_loaded memory-mcp-v2-py
+    stop_maint_timer_recording_state
+    install_proxy_wants_dropin
+    install_maint_dropin
+    "$SYSTEMCTL" daemon-reload
+    replace_unit memory-mcp-v2 memory-mcp-v2-py wait_listen_8010
+    "$VERIFY_SESSIONS" check-hold --no-hold-lock
+    restore_maint_timer_if_needed
+    ;;
+  *)
+    usage
+    ;;
+esac
