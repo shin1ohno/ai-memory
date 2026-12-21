@@ -9,9 +9,12 @@ Type=simple
 User=root
 Group=root
 WorkingDirectory=/opt/es-memory/app-v2
+# Required embedding-v4.env follows memory-v2.env so later EnvironmentFile=
+# entries always override memory-v2.env (systemd.exec(5)). ExecStartPre
+# verifies effective EMBEDDING_MODEL, EMBEDDING_DIMENSIONS, and -v4 indices.
 EnvironmentFile=/opt/es-memory/memory-v2.env
 EnvironmentFile=-/opt/es-memory/proxy-secret.env
-EnvironmentFile=-/opt/es-memory/embedding-v4.env
+EnvironmentFile=/opt/es-memory/embedding-v4.env
 Environment=EMBEDDING_MODEL=voyage-4-large
 Environment=FACT_INDEX=memory-fact-v4
 Environment=KNOWLEDGE_INDEX=memory-knowledge-v4
@@ -21,12 +24,10 @@ Environment=SESSION_MESSAGE_INDEX=memory-session-message-v4
 Environment=STATS_INDEX=memory-stats
 Environment=ALL_ALIAS=memory-all-v4
 Environment="CLIENT_POLICY=memory-keeper=;monitoring-prober=;memory-mirror=ingest,forget@file-memory;session-search-pro-dev=;session-search-mini=;session-search-neo="
+ExecStartPre=/opt/es-memory/rollback/verify-sessions check-v4-env
 ExecStart=/opt/es-memory/venv/bin/uvicorn server:app --host 127.0.0.1 --port 8010 --workers 1 --no-access-log
 Restart=on-failure
 RestartSec=5
 MemoryMax=1024M
 LimitNOFILE=65536
 TasksMax=256
-
-[Install]
-WantedBy=multi-user.target

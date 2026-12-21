@@ -6,42 +6,65 @@ Runtime drop-ins deployed to `/opt/es-memory/rollback/` on CT 119 alongside
 
 ## Files
 
-- `memory-v2-proxy.l1.conf` (`[P]`): overrides `UPSTREAM_URL` and
+- `memory-v2-proxy.l1.conf` (`[P]`): resets `Wants=` to `network-online.target`
+  (removing `Wants=memory-mcp-v2.service` so proxy restarts do not pull in the
+  conflicting production unit) and overrides `UPSTREAM_URL` and
   `UPSTREAM_SESSIONS_URL` back to `http://127.0.0.1:8010/memory`.
+- `memory-v2-proxy-wants.l1.conf`: resets `Wants=` to `network-online.target`
+  for `memory-v2-proxy-py` (S0) and `memory-v2-proxy` (S5) where upstream env
+  does not need overriding.
 - `memory-session-maint.py.conf` (`[M]`): clears `ExecStart=` and restores the
   Python venv `sessions_maint.py run` command for `Type=oneshot`.
+- `canary.env.example`: template for `/opt/es-memory/canary.env` (mode 0600),
+  required by `memory-mcp-canary-py.service` and `memory-mcp-canary-rs.service`.
 
 ## Stage Actions (`bin/rollback-l1 <stage>`)
 
 | Stage | Action summary |
 |---|---|
-| `S0` | Stop `memory-v2-proxy`; start `memory-v2-proxy-py`. |
-| `S1`, `S1T` | Stop shadow/canary units (`memory-v2-proxy-rs`, `memory-mcp-rs`, `memory-mcp-canary-rs`, `memory-mcp-canary-py`). Leaves production `memory-v2-proxy` untouched (run `S0` explicitly if the proxy itself is at fault). |
+| `S0` | Verify `memory-v2-proxy-py` is loaded, install `Wants=` reset drop-in, `daemon-reload`, replace `memory-v2-proxy` with `memory-v2-proxy-py`, verify via `verify-sessions check-hold --no-hold-lock --proxy-unit memory-v2-proxy-py`. |
+| `S1`, `S1T` | Stop shadow and canary units (`memory-v2-proxy-rs`, `memory-mcp-rs`, `memory-mcp-canary-rs`, `memory-mcp-canary-py`). Leaves production `memory-v2-proxy` untouched (run `S0` explicitly if the proxy itself is at fault). |
 | `S2R` | Install `[P]`, `daemon-reload`, restart `memory-v2-proxy`, stop `memory-mcp-rs`. |
-| `S2`, `S3` | Stop maint timer, install `[P]` and `[M]`, `daemon-reload`, restart `memory-v2-proxy`, stop `memory-mcp-rs`, restart maint timer. |
-| `S4` | Stop maint timer, install `[P]` and `[M]`, `daemon-reload`, stop `memory-mcp-v2`, start `memory-mcp-v2-py`, wait for `:8010`, restart `memory-v2-proxy`, stop `memory-mcp-rs`, restart maint timer. |
-| `S5` | Stop maint timer, install `[M]`, `daemon-reload`, stop `memory-mcp-v2`, start `memory-mcp-v2-py`, wait for `:8010`, restart maint timer. |
+| `S2`, `S3` | Record and stop maint timer if active, install `[P]` and `[M]`, `daemon-reload`, restart `memory-v2-proxy`, stop `memory-mcp-rs`, restore maint timer if previously active. |
+| `S4` | Verify `memory-mcp-v2-py` is loaded, record and stop maint timer if active, install `[P]` and `[M]`, `daemon-reload`, replace `memory-mcp-v2` with `memory-mcp-v2-py`, wait for HTTP readiness on `:8010`, restart `memory-v2-proxy`, stop `memory-mcp-rs`, restore maint timer if previously active, verify via `verify-sessions check-hold --no-hold-lock`. |
+| `S5` | Verify `memory-mcp-v2-py` is loaded, record and stop maint timer if active, install `Wants=` reset drop-in and `[M]`, `daemon-reload`, replace `memory-mcp-v2` with `memory-mcp-v2-py`, wait for HTTP readiness on `:8010`, restore maint timer if previously active, verify via `verify-sessions check-hold --no-hold-lock`. |
 
-## Reboot Persistence (Important)
+## Never Enable Standby or Canary Units
 
-L1 rollback is **NOT reboot-persistent**:
+Never run `systemctl enable` on standby or canary units (`memory-mcp-v2-py.service`,
+`memory-v2-proxy-py.service`, `memory-mcp-canary-py.service`,
+`memory-mcp-canary-rs.service`). They are started manually by `bin/rollback-l1`
+or during S1T testing only. `memory-mcp-v2-py.service` and
+`memory-mcp-canary-py.service` omit `[Install]` to prevent accidental enabling.
 
-- Drop-ins installed under `/run/systemd/system/*.service.d/l1.conf` live on
-  tmpfs (`/run`) and disappear when CT 119 reboots.
+## Canary Write Journal Scope
+
+The Python canary (`memory-mcp-canary-py.service`) does not write
+`SESSION_WRITE_JOURNAL`. Only the Rust server writes `session-writes.jsonl`,
+and `memory-mcp-canary-rs.service` isolates its writes to
+`/var/lib/ai-memory/canary/session-writes.jsonl`.
+
+## Reboot Persistence
+
+L1 rollback is not reboot-persistent:
+
+- Drop-ins installed under `/run/systemd/system/*.service.d/` live on tmpfs
+  (`/run`) and disappear when CT 119 reboots.
 - `systemctl stop` does not disable units, so a reboot before L2 reverts CT 119
   to the pre-L1 Rust configuration (including starting `memory-mcp-rs` and
   firing `memory-session-maint.timer` via `OnBootSec=10min`).
-- Always complete **L2 rollback** (reverting setup pins and removing `/run`
-  drop-ins) on the **same day** as L1.
+- Complete L2 rollback (reverting setup pins and removing `/run` drop-ins) on
+  the same day as L1.
 - If CT 119 reboots before L2 finishes (detectable via `uptime -s` and
-  `verify-sessions check-hold`), stop any in-progress recovery steps, re-run
-  `bin/rollback-l1 <stage>`, re-verify `/health`, `--check`, `ccs status`, and
-  re-acquire `session-recovery-hold` before continuing.
+  `verify-sessions check-hold`), stop in-progress recovery steps, re-run
+  `bin/rollback-l1 <stage>`, re-verify `/health`, `--check`, and `ccs status`,
+  and re-acquire `session-recovery-hold` before continuing.
 
 ## In-Flight Maintenance Safety
 
-`bin/rollback-l1` stops only `memory-session-maint.timer` and **never kills an
-in-flight `memory-session-maint.service` run**, so an active remask cannot be
-interrupted between rewriting an archive object and updating the ES sha256.
-If `bin/rollback-l1` fails mid-way (including inside helper functions), its
-`ERR` trap (`set -eEuo pipefail`) restores `memory-session-maint.timer`.
+`bin/rollback-l1` stops only `memory-session-maint.timer` (when it was active)
+and never kills an in-flight `memory-session-maint.service` run, so an active
+remask cannot be interrupted between rewriting an archive object and updating
+the ES sha256. If `bin/rollback-l1` fails or receives `INT`, `TERM`, or `HUP`,
+its trap (`set -eEuo pipefail`) restores `memory-session-maint.timer` if it was
+active before the rollback started.

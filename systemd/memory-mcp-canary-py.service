@@ -26,13 +26,10 @@ Environment=SESSION_INDEX=rust-canary-session
 Environment=SESSION_MESSAGE_INDEX=rust-canary-session-message
 Environment=SHADOW_READONLY=0
 Environment="CLIENT_POLICY=memory-keeper=;monitoring-prober=;memory-mirror=ingest,forget@file-memory;session-search-pro-dev=;session-search-mini=;session-search-neo="
-ExecStartPre=/opt/es-memory/rollback/verify-sessions check-canary-env
+ExecStartPre=/opt/es-memory/rollback/verify-sessions check-canary-env --prod-secret-file /opt/es-memory/proxy-secret.env
 ExecStart=/opt/es-memory/venv/bin/uvicorn server:app --host 127.0.0.1 --port 18012 --workers 1 --no-access-log
 Restart=on-failure
 RestartSec=5
 MemoryMax=1024M
 LimitNOFILE=65536
 TasksMax=256
-
-[Install]
-WantedBy=multi-user.target
