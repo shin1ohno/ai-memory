@@ -28,5 +28,3 @@ MemoryMax=256M
 LimitNOFILE=65536
 TasksMax=256
 
-[Install]
-WantedBy=multi-user.target

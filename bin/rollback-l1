@@ -9,7 +9,10 @@
 set -eEuo pipefail
 
 # Gate all test overrides behind explicit ROLLBACK_L1_TEST=1 so production runs
-# ignore caller environment variables.
+# ignore caller environment variables. verify-sessions honours its own overrides
+# (SYSTEMCTL, LSLOCKS, SS, PROC_ROOT, VENV_PYTHON) only with VERIFY_SESSIONS_TEST=1,
+# and check-hold is the exit gate, so the production branch removes all six from
+# the environment it passes on.
 if [ "${ROLLBACK_L1_TEST:-0}" = "1" ]; then
   ROLLBACK_DIR="${ROLLBACK_DIR:-/opt/es-memory/rollback}"
   RUN_SYSTEMD_DIR="${RUN_SYSTEMD_DIR:-/run/systemd/system}"
@@ -20,7 +23,9 @@ if [ "${ROLLBACK_L1_TEST:-0}" = "1" ]; then
   WAIT_TIMEOUT="${WAIT_TIMEOUT:-30}"
   SKIP_WAIT_8010="${SKIP_WAIT_8010:-}"
   PYTHON_BIN="${PYTHON_BIN:-python3}"
+  export VERIFY_SESSIONS_TEST=1
 else
+  unset SYSTEMCTL LSLOCKS SS PROC_ROOT VENV_PYTHON VERIFY_SESSIONS_TEST
   ROLLBACK_DIR="/opt/es-memory/rollback"
   RUN_SYSTEMD_DIR="/run/systemd/system"
   SYSTEMCTL="systemctl"
@@ -97,16 +102,41 @@ stop_if_loaded() {
   done
 }
 
-# Stop production unit and start standby replacement; if start fails, report
-# and attempt to restart the stopped production unit before failing.
+# Stop the production unit, start the standby replacement and, when a readiness
+# check is given, wait for it. If the start or the readiness check fails, stop
+# the standby, start the production unit again, report the outcome of that
+# attempt (only after it ran) and fail either way.
 replace_unit() {
-  local prod_unit="$1" standby_unit="$2"
+  local prod_unit="$1" standby_unit="$2" ready_check="${3:-}" reason=""
   stop_if_loaded "$prod_unit"
   if ! "$SYSTEMCTL" start "$standby_unit"; then
-    echo "PRODUCTION UNIT STOPPED: $prod_unit" >&2
-    "$SYSTEMCTL" start "$prod_unit" || true
-    return 1
+    reason="start of $standby_unit failed"
+  elif [ -n "$ready_check" ] && ! "$ready_check"; then
+    reason="$standby_unit did not become ready"
+  else
+    return 0
   fi
+  echo "ERROR: $reason; stopping $standby_unit and restarting $prod_unit" >&2
+  "$SYSTEMCTL" stop "$standby_unit" || true
+  if "$SYSTEMCTL" start "$prod_unit"; then
+    echo "recovery: restarted $prod_unit" >&2
+  else
+    echo "recovery FAILED $prod_unit: production unit is stopped" >&2
+  fi
+  return 1
+}
+
+# Fail before any systemctl call when a drop-in source the stage installs is
+# missing next to this script.
+require_dropin_sources() {
+  local name missing=0
+  for name in "$@"; do
+    if [ ! -f "$ROLLBACK_DIR/$name" ]; then
+      echo "ERROR: missing drop-in source $ROLLBACK_DIR/$name; nothing was stopped" >&2
+      missing=1
+    fi
+  done
+  return "$missing"
 }
 
 install_proxy_dropin() {
@@ -170,8 +200,7 @@ wait_listen_8010() {
     fi
     if [ "$rc" -ne 10 ]; then
       echo "ERROR: health probe command failed (rc=$rc)" >&2
-      # Fail directly inside this function so set -E is required for ERR trap.
-      (exit "$rc")
+      return "$rc"
     fi
     sleep 1 &
     wait $!
@@ -181,8 +210,13 @@ wait_listen_8010() {
   return 1
 }
 
+P_DROPIN=memory-v2-proxy.l1.conf
+WANTS_DROPIN=memory-v2-proxy-wants.l1.conf
+M_DROPIN=memory-session-maint.py.conf
+
 case "$stage" in
   S0)
+    require_dropin_sources "$WANTS_DROPIN"
     require_loaded memory-v2-proxy-py
     install_proxy_py_wants_dropin
     "$SYSTEMCTL" daemon-reload
@@ -195,12 +229,14 @@ case "$stage" in
     stop_if_loaded memory-v2-proxy-rs memory-mcp-rs memory-mcp-canary-rs memory-mcp-canary-py
     ;;
   S2R)
+    require_dropin_sources "$P_DROPIN"
     install_proxy_dropin
     "$SYSTEMCTL" daemon-reload
     "$SYSTEMCTL" restart memory-v2-proxy
     stop_if_loaded memory-mcp-rs
     ;;
   S2|S3)
+    require_dropin_sources "$P_DROPIN" "$M_DROPIN"
     stop_maint_timer_recording_state
     install_proxy_dropin
     install_maint_dropin
@@ -210,28 +246,30 @@ case "$stage" in
     restore_maint_timer_if_needed
     ;;
   S4)
+    require_dropin_sources "$P_DROPIN" "$M_DROPIN"
     require_loaded memory-mcp-v2-py
     stop_maint_timer_recording_state
     install_proxy_dropin
     install_maint_dropin
     "$SYSTEMCTL" daemon-reload
-    replace_unit memory-mcp-v2 memory-mcp-v2-py
-    wait_listen_8010
+    replace_unit memory-mcp-v2 memory-mcp-v2-py wait_listen_8010
     "$SYSTEMCTL" restart memory-v2-proxy
     stop_if_loaded memory-mcp-rs
-    restore_maint_timer_if_needed
+    # check-hold gates the exit before the timer comes back; on failure the
+    # ERR trap restores the timer.
     "$VERIFY_SESSIONS" check-hold --no-hold-lock
+    restore_maint_timer_if_needed
     ;;
   S5)
+    require_dropin_sources "$WANTS_DROPIN" "$M_DROPIN"
     require_loaded memory-mcp-v2-py
     stop_maint_timer_recording_state
     install_proxy_wants_dropin
     install_maint_dropin
     "$SYSTEMCTL" daemon-reload
-    replace_unit memory-mcp-v2 memory-mcp-v2-py
-    wait_listen_8010
-    restore_maint_timer_if_needed
+    replace_unit memory-mcp-v2 memory-mcp-v2-py wait_listen_8010
     "$VERIFY_SESSIONS" check-hold --no-hold-lock
+    restore_maint_timer_if_needed
     ;;
   *)
     usage

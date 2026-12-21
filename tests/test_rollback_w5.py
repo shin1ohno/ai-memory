@@ -25,6 +25,8 @@ ROLLBACK_L1 = REPO / "bin/rollback-l1"
 VERIFY_SESSIONS = REPO / "bin/verify-sessions"
 CANARY_PY_UNIT = REPO / "systemd/memory-mcp-canary-py.service"
 V2_PY_UNIT = REPO / "systemd/memory-mcp-v2-py.service"
+PROXY_PY_UNIT = REPO / "systemd/memory-v2-proxy-py.service"
+EMBEDDING_V4_EXAMPLE = REPO / "systemd/rollback/embedding-v4.env.example"
 ROLLBACK_README = REPO / "systemd/rollback/README.md"
 CANARY_ENV_EXAMPLE = REPO / "systemd/rollback/canary.env.example"
 REPO_REDACT = REPO / "memory-mcp/session_redact.py"
@@ -110,6 +112,7 @@ def _make_fake_systemctl(
     fail_restart_units: set[str] | None = None,
     fail_show: bool = False,
     timer_active: bool = True,
+    echo_stderr: bool = False,
 ) -> Path:
     not_found = " ".join(sorted(not_found_units or set()))
     fail_stop = " ".join(sorted(fail_stop_units or set()))
@@ -119,7 +122,8 @@ def _make_fake_systemctl(
     stub.write_text(
         "#!/usr/bin/env bash\n"
         f"echo \"$*\" >> {json.dumps(str(log_file))}\n"
-        "cmd=${1:-}\n"
+        + ('echo "systemctl $*" >&2\n' if echo_stderr else "")
+        + "cmd=${1:-}\n"
         'if [ "$cmd" = "is-active" ]; then\n'
         '  unit="${@: -1}"\n'
         '  if [ "$unit" = "memory-session-maint.timer" ]; then\n'
@@ -177,10 +181,13 @@ def _make_fake_systemctl(
     return stub
 
 
-def _make_passing_verify_stub(tmp: Path, log_file: Path | None = None) -> Path:
+def _make_passing_verify_stub(tmp: Path, log_file: Path | None = None, *, exit_code: int = 0) -> Path:
     stub = tmp / "verify-sessions-stub"
     log_line = f'echo "VERIFY $*" >> {json.dumps(str(log_file))}\n' if log_file else ""
-    stub.write_text(f"#!/usr/bin/env bash\n{log_line}echo '{{\"ok\": true}}'\nexit 0\n", encoding="utf-8")
+    ok = "true" if exit_code == 0 else "false"
+    stub.write_text(
+        f"#!/usr/bin/env bash\n{log_line}echo '{{\"ok\": {ok}}}'\nexit {exit_code}\n", encoding="utf-8"
+    )
     stub.chmod(0o755)
     return stub
 
@@ -334,6 +341,7 @@ def _make_check_hold_harness(tmp: Path, *, proxy_unit: str = "memory-v2-proxy") 
 
     env = os.environ.copy()
     env.update(
+        VERIFY_SESSIONS_TEST="1",
         SYSTEMCTL=str(fake_systemctl),
         LSLOCKS=str(fake_lslocks),
         SS=str(fake_ss),
@@ -382,7 +390,16 @@ class TestRollbackL1(unittest.TestCase):
     def test_all_stages_follow_plan_section_4_and_idempotent(self):
         """Finding 9: verify S0, S2R, S2, S3, S4, S5 sequences and never killing maint service."""
         cases = {
-            "S0": (["daemon-reload", "stop memory-v2-proxy", "start memory-v2-proxy-py"], False, False),
+            "S0": (
+                [
+                    "daemon-reload",
+                    "stop memory-v2-proxy",
+                    "start memory-v2-proxy-py",
+                    "VERIFY check-hold --no-hold-lock --proxy-unit memory-v2-proxy-py",
+                ],
+                False,
+                False,
+            ),
             "S2R": (["daemon-reload", "restart memory-v2-proxy", "stop memory-mcp-rs"], True, False),
             "S2": (
                 [
@@ -414,6 +431,7 @@ class TestRollbackL1(unittest.TestCase):
                     "start memory-mcp-v2-py",
                     "restart memory-v2-proxy",
                     "stop memory-mcp-rs",
+                    "VERIFY check-hold --no-hold-lock",
                     "start memory-session-maint.timer",
                 ],
                 True,
@@ -425,6 +443,7 @@ class TestRollbackL1(unittest.TestCase):
                     "daemon-reload",
                     "stop memory-mcp-v2",
                     "start memory-mcp-v2-py",
+                    "VERIFY check-hold --no-hold-lock",
                     "start memory-session-maint.timer",
                 ],
                 False,
@@ -436,7 +455,9 @@ class TestRollbackL1(unittest.TestCase):
                 tmp = Path(td)
                 log_file = tmp / "systemctl.log"
                 stub = _make_fake_systemctl(tmp, log_file)
-                env, run_sd = _setup_rollback_env(tmp, stub)
+                env, run_sd = _setup_rollback_env(
+                    tmp, stub, verify_stub=_make_passing_verify_stub(tmp, log_file)
+                )
                 p = subprocess.run([str(ROLLBACK_L1), stage], env=env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 actions = [
@@ -448,6 +469,12 @@ class TestRollbackL1(unittest.TestCase):
                 self.assertNotIn("stop memory-session-maint.service", actions)
                 self.assertEqual((run_sd / "memory-v2-proxy.service.d/l1.conf").exists(), want_proxy_dropin)
                 self.assertEqual((run_sd / "memory-session-maint.service.d/l1.conf").exists(), want_maint_dropin)
+                # R2-10: check-hold gates the exit BEFORE the maint timer comes back.
+                if stage in ("S4", "S5"):
+                    self.assertLess(
+                        actions.index("VERIFY check-hold --no-hold-lock"),
+                        actions.index("start memory-session-maint.timer"),
+                    )
                 p2 = subprocess.run([str(ROLLBACK_L1), stage], env=env, capture_output=True, text=True)
                 self.assertEqual(p2.returncode, 0, p2.stderr)
 
@@ -560,7 +587,7 @@ class TestRollbackL1(unittest.TestCase):
                     "    if st['active'].get('memory-mcp-v2-py'):\n"
                     "        server_exe.symlink_to(real_py)\n"
                     "        server_cg.write_text('0::/system.slice/memory-mcp-v2-py.service\\n')\n"
-                    "    elif st['active'].get('memory-mcp-v2') and st['stage'] in ('S4', 'S5'):\n"
+                    "    elif st['active'].get('memory-mcp-v2') and (st['stage'] in ('S4', 'S5') or st.get('v2_is_rust')):\n"
                     "        server_exe.symlink_to(rust_bin)\n"
                     "        server_cg.write_text('0::/system.slice/memory-mcp-v2.service\\n')\n"
                     "    else:\n"
@@ -575,12 +602,18 @@ class TestRollbackL1(unittest.TestCase):
                     "    unit = args[-1]\n"
                     "    if prop == 'LoadState':\n"
                     "        print('loaded')\n"
+                    "    elif prop == 'Wants':\n"
+                    "        u = unit[:-len('.service')] if unit.endswith('.service') else unit\n"
+                    "        wants = ['network-online.target']\n"
+                    "        if not st['wants_cleared'].get(u, False):\n"
+                    "            wants.insert(0, 'memory-mcp-v2.service')\n"
+                    "        print(' '.join(wants))\n"
                     "    elif prop == 'MainPID':\n"
                     f"        print({proxy_pid} if 'proxy' in unit else 0)\n"
                     "    elif prop == 'ExecStart':\n"
                     "        if 'maint' in unit:\n"
                     "            print('{ path=/opt/es-memory/venv/bin/python ; argv[]=/opt/es-memory/venv/bin/python /opt/es-memory/app-v2/sessions_maint.py run ; ignore_errors=no }')\n"
-                    "        elif unit == 'memory-mcp-v2.service' and st['stage'] in ('S4', 'S5'):\n"
+                    "        elif unit == 'memory-mcp-v2.service' and (st['stage'] in ('S4', 'S5') or st.get('v2_is_rust')):\n"
                     "            print('{ path=/opt/es-memory/bin/current/ai-memory-server ; argv[]=/opt/es-memory/bin/current/ai-memory-server ; ignore_errors=no }')\n"
                     "        else:\n"
                     "            print('{ path=/opt/es-memory/venv/bin/uvicorn ; argv[]=/opt/es-memory/venv/bin/uvicorn server:app --host 127.0.0.1 --port 8010 ; ignore_errors=no }')\n"
@@ -674,6 +707,95 @@ class TestRollbackL1(unittest.TestCase):
                         0,
                         "S4 must fail check-hold when Wants= reset drop-in is absent",
                     )
+                    bad_failures = json.loads(p_bad.stdout.strip().splitlines()[-1])["failures"]
+                    self.assertIn(
+                        f":8010 pid {server_pid} exe {str(rust_bin.resolve())!r} != {str(real_py.resolve())!r}",
+                        bad_failures,
+                    )
+                    self.assertIn(
+                        ":8010 unit memory-mcp-v2.service ExecStart is not uvicorn server:app: "
+                        "[['/opt/es-memory/bin/current/ai-memory-server']]",
+                        bad_failures,
+                    )
+
+                def _reset_world(*, py_active: bool, v2_is_rust: bool) -> None:
+                    state_file.write_text(
+                        json.dumps(
+                            {
+                                "active": {
+                                    "memory-v2-proxy": True,
+                                    "memory-v2-proxy-py": False,
+                                    "memory-mcp-v2": not py_active,
+                                    "memory-mcp-v2-py": py_active,
+                                    "memory-mcp-rs": False,
+                                    "memory-session-maint.timer": True,
+                                },
+                                "reloaded": False,
+                                "wants_cleared": {"memory-v2-proxy": False, "memory-v2-proxy-py": False},
+                                "stage": "S0",
+                                "v2_is_rust": v2_is_rust,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+
+                def _wants(unit: str) -> str:
+                    return subprocess.run(
+                        [str(fake_systemctl), "show", "-p", "Wants", "--value", unit],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    ).stdout.strip()
+
+                rb_dir = Path(env["ROLLBACK_DIR"])
+                wants_src = rb_dir / "memory-v2-proxy-wants.l1.conf"
+                good_wants = (REPO / "systemd/rollback/memory-v2-proxy-wants.l1.conf").read_text(encoding="utf-8")
+                ch_env = dict(env, VERIFY_SESSIONS_TEST="1")
+                check_hold = [str(VERIFY_SESSIONS), "check-hold", "--no-hold-lock"]
+
+                # S0 negative control: S0 run after an S4/S5 rollback (memory-mcp-v2 is the Rust
+                # binary, memory-mcp-v2-py serves :8010). Starting memory-v2-proxy-py without the
+                # Wants= reset pulls Rust memory-mcp-v2 back, which kills the standby.
+                if stage == "S0":
+                    for with_reset in (True, False):
+                        wants_src.write_text(good_wants if with_reset else "[Unit]\n", encoding="utf-8")
+                        _reset_world(py_active=True, v2_is_rust=True)
+                        p_s0 = subprocess.run([str(ROLLBACK_L1), "S0"], env=env, capture_output=True, text=True)
+                        if with_reset:
+                            self.assertEqual(_wants("memory-v2-proxy-py"), "network-online.target")
+                            self.assertEqual(p_s0.returncode, 0, f"{p_s0.stdout} {p_s0.stderr}")
+                        else:
+                            self.assertEqual(
+                                _wants("memory-v2-proxy-py"), "memory-mcp-v2.service network-online.target"
+                            )
+                            self.assertNotEqual(p_s0.returncode, 0, "S0 must fail without the Wants= reset")
+                            s0_failures = json.loads(p_s0.stdout.strip().splitlines()[-1])["failures"]
+                            self.assertIn(
+                                f":8010 pid {server_pid} exe {str(rust_bin.resolve())!r} != "
+                                f"{str(real_py.resolve())!r}",
+                                s0_failures,
+                            )
+
+                # S5 never restarts memory-v2-proxy itself, so exercise the drop-in: restart the
+                # proxy after S5 (Restart=on-failure or by hand) and re-run check-hold.
+                if stage == "S5":
+                    for with_reset in (True, False):
+                        wants_src.write_text(good_wants if with_reset else "[Unit]\n", encoding="utf-8")
+                        _reset_world(py_active=False, v2_is_rust=True)
+                        p_s5 = subprocess.run([str(ROLLBACK_L1), "S5"], env=env, capture_output=True, text=True)
+                        self.assertEqual(p_s5.returncode, 0, f"{p_s5.stdout} {p_s5.stderr}")
+                        subprocess.run([str(fake_systemctl), "restart", "memory-v2-proxy"], check=True)
+                        p_after = subprocess.run(check_hold, env=ch_env, capture_output=True, text=True)
+                        if with_reset:
+                            self.assertEqual(_wants("memory-v2-proxy"), "network-online.target")
+                            self.assertEqual(p_after.returncode, 0, p_after.stdout)
+                        else:
+                            self.assertNotEqual(p_after.returncode, 0, "proxy restart must pull Rust back")
+                            self.assertIn(
+                                f":8010 pid {server_pid} exe {str(rust_bin.resolve())!r} != "
+                                f"{str(real_py.resolve())!r}",
+                                json.loads(p_after.stdout)["failures"],
+                            )
 
     def test_f5_precheck_and_prod_recovery(self):
         """F5: verify replacement is loaded before stopping prod; on start failure log and restart prod."""
@@ -693,103 +815,110 @@ class TestRollbackL1(unittest.TestCase):
                 calls = log_file.read_text(encoding="utf-8").splitlines()
                 self.assertNotIn(f"stop {prod_unit}", calls, "must never stop production before checking replacement")
 
-            # Case B: replacement unit fails to start -> print PRODUCTION UNIT STOPPED and restart prod
-            with self.subTest(stage=stage, case="start_fail"), tempfile.TemporaryDirectory() as td:
-                tmp = Path(td)
-                log_file = tmp / "systemctl.log"
-                stub = _make_fake_systemctl(tmp, log_file, fail_start_units={standby_unit})
-                env, _ = _setup_rollback_env(tmp, stub)
-                p = subprocess.run([str(ROLLBACK_L1), stage], env=env, capture_output=True, text=True)
-                self.assertNotEqual(p.returncode, 0)
-                self.assertIn(f"PRODUCTION UNIT STOPPED: {prod_unit}", p.stderr)
-                calls = log_file.read_text(encoding="utf-8").splitlines()
-                self.assertIn(f"start {prod_unit}", calls, "must attempt to restart stopped production unit")
-                if stage in ("S4", "S5"):
-                    self.assertEqual(calls.count("start memory-session-maint.timer"), 1)
+            # Case B: replacement unit fails to start -> stop standby, restart prod, report after the attempt
+            for recovery_ok in (True, False):
+                with self.subTest(stage=stage, case="start_fail", recovery_ok=recovery_ok), \
+                        tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td)
+                    log_file = tmp / "systemctl.log"
+                    fail_start = {standby_unit} if recovery_ok else {standby_unit, prod_unit}
+                    stub = _make_fake_systemctl(tmp, log_file, fail_start_units=fail_start, echo_stderr=True)
+                    env, _ = _setup_rollback_env(tmp, stub)
+                    p = subprocess.run([str(ROLLBACK_L1), stage], env=env, capture_output=True, text=True)
+                    self.assertNotEqual(p.returncode, 0)
+                    calls = log_file.read_text(encoding="utf-8").splitlines()
+                    self.assertIn(f"start {prod_unit}", calls, "must attempt to restart stopped production unit")
+                    self.assertGreater(calls.index(f"start {prod_unit}"), calls.index(f"stop {standby_unit}"))
+                    outcome = f"recovery: restarted {prod_unit}" if recovery_ok else f"recovery FAILED {prod_unit}"
+                    self.assertIn(outcome, p.stderr)
+                    self.assertLess(p.stderr.index(f"systemctl start {prod_unit}"), p.stderr.index(outcome))
+                    self.assertNotIn("PRODUCTION UNIT STOPPED", p.stderr)
+                    if stage in ("S4", "S5"):
+                        self.assertEqual(calls.count("start memory-session-maint.timer"), 1)
 
-    def test_f7_sigterm_restores_timer(self):
-        """F7: SIGTERM during wait_listen_8010 restores maint timer and exits non-zero."""
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            log_file = tmp / "systemctl.log"
-            stub = _make_fake_systemctl(tmp, log_file)
-            env, _ = _setup_rollback_env(tmp, stub)
-            env.pop("SKIP_WAIT_8010", None)
-            sock = socket.socket()
-            sock.bind(("127.0.0.1", 0))
-            closed_port = sock.getsockname()[1]
-            sock.close()
-            env["WAIT_PORT"] = str(closed_port)
-            env["WAIT_TIMEOUT"] = "15"
-
-            proc = subprocess.Popen(
-                [str(ROLLBACK_L1), "S4"],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            try:
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline:
-                    if log_file.exists() and "start memory-mcp-v2-py" in log_file.read_text(encoding="utf-8"):
-                        break
-                    time.sleep(0.05)
-                time.sleep(0.2)
-                proc.send_signal(signal.SIGTERM)
-                out, err = proc.communicate(timeout=5)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.communicate()
-
-            self.assertNotEqual(proc.returncode, 0, f"SIGTERM must exit non-zero: {out} {err}")
-            calls = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(
-                calls.count("start memory-session-maint.timer"),
-                1,
-                f"SIGTERM trap did not restore maint timer once: {calls}",
-            )
-
-    def test_f8_err_trap_requires_set_E(self):
-        """F8 / Finding 14: failures inside functions restore timer with set -E, and FAIL when mutated to omit -E."""
-        for label, use_bad_python in (("wait_probe_tool_error", True), ("install_maint_dropin_error", False)):
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+    def test_f7_signals_restore_timer(self):
+        """F7: TERM, INT or HUP during wait_listen_8010 restores the maint timer once and exits non-zero."""
+        for sig, want_rc in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td)
                 log_file = tmp / "systemctl.log"
                 stub = _make_fake_systemctl(tmp, log_file)
-                env, _ = _setup_rollback_env(tmp, stub, include_dropins=use_bad_python)
-                if use_bad_python:
-                    env.pop("SKIP_WAIT_8010", None)
-                    bad_py = tmp / "bad-python"
-                    bad_py.write_text("#!/usr/bin/env bash\nexit 2\n", encoding="utf-8")
-                    bad_py.chmod(0o755)
-                    env["PYTHON_BIN"] = str(bad_py)
-                    env["WAIT_TIMEOUT"] = "2"
-                    stage = "S4"
-                else:
-                    stage = "S5"
+                env, _ = _setup_rollback_env(tmp, stub)
+                env.pop("SKIP_WAIT_8010", None)
+                sock = socket.socket()
+                sock.bind(("127.0.0.1", 0))
+                closed_port = sock.getsockname()[1]
+                sock.close()
+                env["WAIT_PORT"] = str(closed_port)
+                env["WAIT_TIMEOUT"] = "15"
 
-                # Real script (with set -E) restores timer once
-                p = subprocess.run([str(ROLLBACK_L1), stage], env=env, capture_output=True, text=True)
+                proc = subprocess.Popen(
+                    [str(ROLLBACK_L1), "S4"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if log_file.exists() and "start memory-mcp-v2-py" in log_file.read_text(encoding="utf-8"):
+                            break
+                        time.sleep(0.05)
+                    time.sleep(0.2)
+                    proc.send_signal(sig)
+                    out, err = proc.communicate(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+
+                self.assertEqual(proc.returncode, want_rc, f"{sig.name} exit: {out} {err}")
+                calls = log_file.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(
+                    calls.count("start memory-session-maint.timer"),
+                    1,
+                    f"{sig.name} trap did not restore maint timer once: {calls}",
+                )
+
+    def test_f8_err_trap_requires_set_E(self):
+        """F8 / Finding 14: a command failing inside a function restores the timer only with set -E."""
+        for label in ("stop_inside_stop_if_loaded", "install_inside_install_function"):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+
+                def _env_for(log: Path) -> dict[str, str]:
+                    if label == "stop_inside_stop_if_loaded":
+                        sc = _make_fake_systemctl(tmp, log, fail_stop_units={"memory-mcp-rs"})
+                        env, _ = _setup_rollback_env(tmp, sc)
+                    else:
+                        sc = _make_fake_systemctl(tmp, log)
+                        env, _ = _setup_rollback_env(tmp, sc)
+                        blocker = tmp / "not-a-dir"
+                        blocker.write_text("", encoding="utf-8")
+                        env["RUN_SYSTEMD_DIR"] = str(blocker / "run")
+                    return env
+
+                stage = "S2" if label == "stop_inside_stop_if_loaded" else "S5"
+                log_file = tmp / "systemctl.log"
+                p = subprocess.run([str(ROLLBACK_L1), stage], env=_env_for(log_file), capture_output=True, text=True)
                 self.assertNotEqual(p.returncode, 0)
                 calls = log_file.read_text(encoding="utf-8").splitlines()
+                self.assertIn("stop memory-session-maint.timer", calls)
                 self.assertEqual(
                     calls.count("start memory-session-maint.timer"),
                     1,
                     f"{label}: ERR trap did not restore timer once: {calls}",
                 )
 
-                # Mutation proof: removing -E from set -eEuo pipefail makes the SAME test fail to restore timer
+                # Mutation proof: removing -E from set -eEuo pipefail makes the SAME run miss the ERR trap
                 mutated = tmp / "rollback-l1-no-E"
                 src = ROLLBACK_L1.read_text(encoding="utf-8")
                 self.assertIn("set -eEuo pipefail", src)
                 mutated.write_text(src.replace("set -eEuo pipefail", "set -euo pipefail", 1), encoding="utf-8")
                 mutated.chmod(0o755)
                 log_mut = tmp / "systemctl-mut.log"
-                stub_mut = _make_fake_systemctl(tmp, log_mut)
-                env_mut = dict(env, SYSTEMCTL=str(stub_mut))
-                p_mut = subprocess.run([str(mutated), stage], env=env_mut, capture_output=True, text=True)
+                p_mut = subprocess.run([str(mutated), stage], env=_env_for(log_mut), capture_output=True, text=True)
                 self.assertNotEqual(p_mut.returncode, 0)
                 calls_mut = log_mut.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(
@@ -910,10 +1039,14 @@ class TestRollbackL1(unittest.TestCase):
             bad_py.write_text("#!/usr/bin/env bash\necho 'ImportError' >&2; exit 2\n", encoding="utf-8")
             bad_py.chmod(0o755)
             env["PYTHON_BIN"] = str(bad_py)
-            env["WAIT_TIMEOUT"] = "2"
+            env["WAIT_TIMEOUT"] = "10"
+            t0 = time.monotonic()
             p_py = subprocess.run([str(ROLLBACK_L1), "S5"], env=env, capture_output=True, text=True)
+            elapsed = time.monotonic() - t0
             self.assertNotEqual(p_py.returncode, 0)
-            self.assertNotIn("did not listen", p_py.stderr)
+            self.assertIn("health probe command failed", p_py.stderr)
+            self.assertNotIn("did not become ready within", p_py.stderr)
+            self.assertLess(elapsed, 10, f"broken probe must fail at once, took {elapsed:.1f}s")
 
     def test_f13_preserve_maint_timer_state(self):
         """F13: if maint timer was already inactive before rollback-l1, do not start it on success or failure."""
@@ -951,25 +1084,175 @@ class TestRollbackL1(unittest.TestCase):
 
     def test_f15_drop_install_never_enable(self):
         """F15: standby/canary units have no [Install] section and README states never enable standby units."""
-        for unit in (V2_PY_UNIT, CANARY_PY_UNIT):
+        for unit in (V2_PY_UNIT, CANARY_PY_UNIT, PROXY_PY_UNIT):
             text = unit.read_text(encoding="utf-8")
             self.assertNotIn("[Install]", text, f"{unit.name} must not have [Install]")
-        readme = ROLLBACK_README.read_text(encoding="utf-8").lower()
-        self.assertIn("never", readme)
-        self.assertIn("enable", readme)
+            self.assertNotIn("WantedBy=", text, f"{unit.name} must not have WantedBy=")
+        raw = ROLLBACK_README.read_text(encoding="utf-8")
+        self.assertIn("Never run `systemctl enable` on standby or canary units", raw)
+        self.assertIn("it never\nstarts a canary unit", raw)
+        self.assertNotIn("They are started manually by `bin/rollback-l1`", raw)
+        self.assertIn("`memory-v2-proxy-py.service` and `memory-mcp-canary-py.service` omit `[Install]`", raw)
 
     def test_f17_readme_stages_reboot(self):
         """F17 / Finding 14-15: README lists every stage name S0..S5 and explains reboot non-persistence."""
         self.assertTrue(ROLLBACK_README.is_file(), f"missing {ROLLBACK_README}")
         raw = ROLLBACK_README.read_text(encoding="utf-8")
-        for stage in ("S0", "S1", "S1T", "S2R", "S2", "S3", "S4", "S5"):
-            self.assertIn(stage, raw, f"README missing stage {stage}")
-        low = raw.lower()
-        self.assertIn("not reboot-persistent", low)
-        self.assertIn("/run", low)
-        self.assertIn("reboot", low)
-        self.assertIn("l2", low)
+        rows = [line for line in raw.splitlines() if line.startswith("| `S")]
+        row_stages = [line.split("|")[1].strip() for line in rows]
+        self.assertEqual(row_stages, ["`S0`", "`S1`, `S1T`", "`S2R`", "`S2`, `S3`", "`S4`", "`S5`"])
+        usage = ROLLBACK_L1.read_text(encoding="utf-8")
+        self.assertIn('echo "Usage: $0 <S0|S1|S1T|S2R|S2|S3|S4|S5>"', usage)
+        self.assertIn("L1 rollback is not reboot-persistent:", raw)
+        self.assertIn("`/run/systemd/system/*.service.d/` live on tmpfs", raw)
+        self.assertIn("disappear when CT 119 reboots", raw)
+        self.assertIn("reverts CT 119\n  to the pre-L1 Rust configuration", raw)
+        self.assertIn("Complete L2 rollback", raw)
+        self.assertIn("re-run\n  `bin/rollback-l1 <stage>`", raw)
 
+
+    def test_r2_2_standby_never_ready_recovers_production(self):
+        """R2-2/R2-7: standby starts but never answers on :8010 -> stop standby, restart prod, report after."""
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        for stage in ("S4", "S5"):
+            for recovery_ok in (True, False):
+                with self.subTest(stage=stage, recovery_ok=recovery_ok), tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td)
+                    log_file = tmp / "systemctl.log"
+                    fail_start = set() if recovery_ok else {"memory-mcp-v2"}
+                    stub = _make_fake_systemctl(tmp, log_file, fail_start_units=fail_start, echo_stderr=True)
+                    env, _ = _setup_rollback_env(tmp, stub, verify_stub=_make_passing_verify_stub(tmp, log_file))
+                    env.pop("SKIP_WAIT_8010", None)
+                    env["WAIT_PORT"] = str(closed_port)
+                    env["WAIT_TIMEOUT"] = "2"
+                    p = subprocess.run([str(ROLLBACK_L1), stage], env=env, capture_output=True, text=True)
+                    self.assertNotEqual(p.returncode, 0, p.stderr)
+                    calls = [
+                        c
+                        for c in log_file.read_text(encoding="utf-8").splitlines()
+                        if not c.startswith(("show ", "is-active "))
+                    ]
+                    i_standby = calls.index("start memory-mcp-v2-py")
+                    self.assertEqual(
+                        calls[i_standby + 1 : i_standby + 3], ["stop memory-mcp-v2-py", "start memory-mcp-v2"], calls
+                    )
+                    self.assertNotIn("restart memory-v2-proxy", calls)
+                    self.assertFalse(any(c.startswith("VERIFY ") for c in calls), calls)
+                    self.assertEqual(calls[-1], "start memory-session-maint.timer")
+                    self.assertEqual(calls.count("start memory-session-maint.timer"), 1)
+                    self.assertIn("memory-mcp-v2-py did not become ready", p.stderr)
+                    outcome = "recovery: restarted memory-mcp-v2" if recovery_ok else "recovery FAILED memory-mcp-v2"
+                    self.assertIn(outcome, p.stderr)
+                    self.assertLess(p.stderr.index("systemctl start memory-mcp-v2\n"), p.stderr.index(outcome))
+
+    def test_r2_3_production_branch_strips_verify_overrides(self):
+        """R2-3: without ROLLBACK_L1_TEST=1, check-hold overrides and VERIFY_SESSIONS_TEST never reach children."""
+        names = ("SYSTEMCTL", "LSLOCKS", "SS", "PROC_ROOT", "VENV_PYTHON", "VERIFY_SESSIONS_TEST")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            dump = tmp / "child-env.json"
+            safe_bin = tmp / "safe_bin"
+            safe_bin.mkdir()
+            sys_sc = safe_bin / "systemctl"
+            sys_sc.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                f"json.dump({{k: os.environ.get(k) for k in {list(names)!r}}}, open({str(dump)!r}, 'w'))\n"
+                "sys.exit(42)\n",
+                encoding="utf-8",
+            )
+            sys_sc.chmod(0o755)
+            env = {
+                "PATH": f"{safe_bin}:/usr/bin:/bin",
+                "SYSTEMCTL": str(tmp / "fake-sc"),
+                "LSLOCKS": str(tmp / "fake-lslocks"),
+                "SS": str(tmp / "fake-ss"),
+                "PROC_ROOT": str(tmp / "proc"),
+                "VENV_PYTHON": str(tmp / "venv-python"),
+                "VERIFY_SESSIONS_TEST": "1",
+            }
+            p = subprocess.run([str(ROLLBACK_L1), "S1"], env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 42, p.stderr)
+            self.assertEqual(json.loads(dump.read_text(encoding="utf-8")), {k: None for k in names})
+
+        # Test branch: VERIFY_SESSIONS_TEST=1 is exported to verify-sessions even if the caller lacks it.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            log_file = tmp / "systemctl.log"
+            stub = _make_fake_systemctl(tmp, log_file)
+            seen = tmp / "verify-env"
+            vstub = tmp / "verify-env-stub"
+            vstub.write_text(
+                f'#!/usr/bin/env bash\necho "${{VERIFY_SESSIONS_TEST-unset}}" > {json.dumps(str(seen))}\n'
+                "echo '{\"ok\": true}'\n",
+                encoding="utf-8",
+            )
+            vstub.chmod(0o755)
+            env, _ = _setup_rollback_env(tmp, stub, verify_stub=vstub)
+            env.pop("VERIFY_SESSIONS_TEST", None)
+            p = subprocess.run([str(ROLLBACK_L1), "S0"], env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(seen.read_text(encoding="utf-8").strip(), "1")
+
+    def test_r2_10_check_hold_failure_restores_timer_after_gate(self):
+        """R2-10: in S4/S5 a failing check-hold exits non-zero; the trap restores the timer after the gate ran."""
+        for stage in ("S4", "S5"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                log_file = tmp / "systemctl.log"
+                stub = _make_fake_systemctl(tmp, log_file)
+                env, _ = _setup_rollback_env(
+                    tmp, stub, verify_stub=_make_passing_verify_stub(tmp, log_file, exit_code=1)
+                )
+                p = subprocess.run([str(ROLLBACK_L1), stage], env=env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 1, p.stderr)
+                calls = [
+                    c
+                    for c in log_file.read_text(encoding="utf-8").splitlines()
+                    if not c.startswith(("show ", "is-active "))
+                ]
+                self.assertEqual(calls[-2:], ["VERIFY check-hold --no-hold-lock", "start memory-session-maint.timer"])
+                self.assertEqual(calls.count("start memory-session-maint.timer"), 1)
+
+    def test_r2_11_missing_dropin_source_fails_before_any_unit_change(self):
+        """R2-11: a missing drop-in source stops the stage before any systemctl call, naming the file."""
+        cases = {
+            "S0": ["memory-v2-proxy-wants.l1.conf"],
+            "S2R": ["memory-v2-proxy.l1.conf"],
+            "S2": ["memory-v2-proxy.l1.conf", "memory-session-maint.py.conf"],
+            "S3": ["memory-v2-proxy.l1.conf", "memory-session-maint.py.conf"],
+            "S4": ["memory-v2-proxy.l1.conf", "memory-session-maint.py.conf"],
+            "S5": ["memory-v2-proxy-wants.l1.conf", "memory-session-maint.py.conf"],
+        }
+        for stage, needed in cases.items():
+            for missing in needed:
+                with self.subTest(stage=stage, missing=missing), tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td)
+                    log_file = tmp / "systemctl.log"
+                    stub = _make_fake_systemctl(tmp, log_file)
+                    env, run_sd = _setup_rollback_env(tmp, stub)
+                    (Path(env["ROLLBACK_DIR"]) / missing).unlink()
+                    p = subprocess.run([str(ROLLBACK_L1), stage], env=env, capture_output=True, text=True)
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn(
+                        f"ERROR: missing drop-in source {Path(env['ROLLBACK_DIR']) / missing}; nothing was stopped",
+                        p.stderr,
+                    )
+                    self.assertFalse(log_file.exists(), log_file.read_text(encoding="utf-8") if log_file.exists() else "")
+                    self.assertFalse(run_sd.exists())
+
+        raw = ROLLBACK_README.read_text(encoding="utf-8")
+        deploy = raw[raw.index("## Deployment") : raw.index("## Stage Actions")]
+        for name in (
+            "memory-v2-proxy.l1.conf",
+            "memory-v2-proxy-wants.l1.conf",
+            "memory-session-maint.py.conf",
+            "embedding-v4.env.example",
+        ):
+            self.assertIn(f"`systemd/rollback/{name}`", deploy)
 
 class TestCanaryUnitsAndIsolation(unittest.TestCase):
     def test_canary_py_unit_enforces_isolation_under_systemd_precedence(self):
@@ -1242,6 +1525,86 @@ class TestCanaryUnitsAndIsolation(unittest.TestCase):
             )
             self.assertNotEqual(p_bad.returncode, 0)
 
+
+    def test_r2_4_prod_secret_checked_reported(self):
+        """R2-4: check-canary-env reports prod_secret_checked; the canary unit passes --prod-secret-file."""
+        import shlex
+
+        valid_env = {
+            "FACT_INDEX": "rust-canary-fact",
+            "KNOWLEDGE_INDEX": "rust-canary-knowledge",
+            "EPISODE_INDEX": "rust-canary-episode",
+            "STATS_INDEX": "rust-canary-stats",
+            "ALL_ALIAS": "rust-canary-all",
+            "SESSION_INDEX": "rust-canary-session",
+            "SESSION_MESSAGE_INDEX": "rust-canary-session-message",
+            "SESSION_ARCHIVE_BACKEND": "none",
+            "PROXY_SHARED_SECRET": "canary-secret",
+        }
+
+        def run(*extra: str) -> tuple[int, dict]:
+            res = subprocess.run(
+                [str(VERIFY_SESSIONS), "check-canary-env", *extra],
+                env={**os.environ, **valid_env},
+                capture_output=True,
+                text=True,
+            )
+            return res.returncode, json.loads(res.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            rc, out = run()
+            self.assertEqual(rc, 0, out)
+            self.assertIs(out["prod_secret_checked"], False)
+
+            good_prod = tmp / "prod.env"
+            good_prod.write_text("PROXY_SHARED_SECRET=different-prod-secret\n", encoding="utf-8")
+            rc, out = run("--prod-secret-file", str(good_prod))
+            self.assertEqual(rc, 0, out)
+            self.assertIs(out["prod_secret_checked"], True)
+
+            same_prod = tmp / "same.env"
+            same_prod.write_text("PROXY_SHARED_SECRET=canary-secret\n", encoding="utf-8")
+            rc, out = run("--prod-secret-file", str(same_prod))
+            self.assertEqual(rc, 1, out)
+            self.assertIs(out["prod_secret_checked"], True)
+            self.assertIn("PROXY_SHARED_SECRET must not match production proxy-secret.env", out["failures"])
+
+            rc, out = run("--prod-secret-file", str(tmp / "missing.env"))
+            self.assertEqual(rc, 1, out)
+            self.assertIs(out["prod_secret_checked"], False)
+
+        _, _, exec_pre = _parse_unit_directives(CANARY_PY_UNIT)
+        canary_checks = [shlex.split(line) for line in exec_pre if "check-canary-env" in line]
+        self.assertEqual(len(canary_checks), 1, exec_pre)
+        argv = canary_checks[0]
+        self.assertIn("--prod-secret-file", argv)
+        self.assertEqual(argv[argv.index("--prod-secret-file") + 1], "/opt/es-memory/proxy-secret.env")
+
+    def test_r2_9_embedding_v4_env_example(self):
+        """R2-9: embedding-v4.env.example satisfies check-v4-env over a legacy memory-v2.env and is in the README."""
+        self.assertTrue(EMBEDDING_V4_EXAMPLE.is_file(), f"missing {EMBEDDING_V4_EXAMPLE}")
+        self.assertIn("`embedding-v4.env.example`", ROLLBACK_README.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            prod_env = tmp / "memory-v2.env"
+            prod_env.write_text(
+                "ES_URL=https://127.0.0.1:9200\nEMBEDDING_MODEL=voyage-3-large\nEMBEDDING_DIMENSIONS=512\n"
+                "FACT_INDEX=memory-fact\nALL_ALIAS=memory-all\n",
+                encoding="utf-8",
+            )
+            merged = _simulate_systemd_env(
+                V2_PY_UNIT,
+                {"/opt/es-memory/memory-v2.env": prod_env, "/opt/es-memory/embedding-v4.env": EMBEDDING_V4_EXAMPLE},
+            )
+            res = subprocess.run(
+                [str(VERIFY_SESSIONS), "check-v4-env"],
+                env={**os.environ, **merged},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout)
+            self.assertEqual(_parse_systemd_env_file(EMBEDDING_V4_EXAMPLE), vs.EXPECTED_V4_ENV)
 
 class TestVerifySessions(unittest.TestCase):
     def test_f2_single_shard_required(self):
@@ -2381,6 +2744,12 @@ class TestVerifySessions(unittest.TestCase):
                 h["maint_lock"],
             ]
 
+            def assert_fails(expected: str, msg: str) -> None:
+                res = subprocess.run(cmd, env=h["env"], capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0, msg)
+                failures = json.loads(res.stdout)["failures"]
+                self.assertTrue(any(expected in f for f in failures), f"{msg}: {expected!r} not in {failures}")
+
             # 0. Happy path
             p_ok = subprocess.run(cmd, env=h["env"], capture_output=True, text=True)
             self.assertEqual(p_ok.returncode, 0, f"{p_ok.stdout} {p_ok.stderr}")
@@ -2388,8 +2757,11 @@ class TestVerifySessions(unittest.TestCase):
 
             # 1. Wrong proxy upstream (:18010 instead of :8010)
             h["proxy_env_file"].write_bytes(b"UPSTREAM_SESSIONS_URL=http://127.0.0.1:18010/memory\0")
-            p_up = subprocess.run(cmd, env=h["env"], capture_output=True, text=True)
-            self.assertNotEqual(p_up.returncode, 0, "wrong proxy upstream must fail")
+            assert_fails(
+                "proxy effective sessions upstream is 'http://127.0.0.1:18010/memory', "
+                "expected http://127.0.0.1:8010/memory",
+                "wrong proxy upstream must fail",
+            )
             h["proxy_env_file"].write_bytes(
                 b"UPSTREAM_URL=http://127.0.0.1:8010/memory\0UPSTREAM_SESSIONS_URL=http://127.0.0.1:8010/memory\0"
             )
@@ -2397,20 +2769,19 @@ class TestVerifySessions(unittest.TestCase):
             # 2. Maint service is activating / active
             for bad_st in ("activating", "active"):
                 h["write_state"](maint_active=bad_st)
-                p_ma = subprocess.run(cmd, env=h["env"], capture_output=True, text=True)
-                self.assertNotEqual(p_ma.returncode, 0, f"maint {bad_st} must fail")
+                assert_fails(f"memory-session-maint.service is still {bad_st}", f"maint {bad_st} must fail")
             h["write_state"]()
 
             # 3. Missing hold pid file
             h["pid_file"].unlink()
-            p_mpid = subprocess.run(cmd, env=h["env"], capture_output=True, text=True)
-            self.assertNotEqual(p_mpid.returncode, 0, "missing hold pid file must fail")
+            assert_fails(f"missing hold pid file: {h['pid_file']}", "missing hold pid file must fail")
 
             # 4. Mismatched hold PPID
             h["pid_file"].write_text(f"{h['child_pid']}\n", encoding="utf-8")
             h["child_stat"].write_text(f"{h['child_pid']} (sleep) S 99999 1 1\n", encoding="utf-8")
-            p_ppid = subprocess.run(cmd, env=h["env"], capture_output=True, text=True)
-            self.assertNotEqual(p_ppid.returncode, 0, "mismatched hold PPID must fail")
+            assert_fails(
+                f"hold pid {h['child_pid']} ppid 99999 != MainPID {h['hold_pid']}", "mismatched hold PPID must fail"
+            )
             h["child_stat"].write_text(f"{h['child_pid']} (sleep) S {h['hold_pid']} 1 1\n", encoding="utf-8")
 
             # 5a. Blocked FLOCK lock (blocker PID present)
@@ -2427,8 +2798,8 @@ class TestVerifySessions(unittest.TestCase):
                     ]
                 }
             )
-            p_blk = subprocess.run(cmd, env=h["env"], capture_output=True, text=True)
-            self.assertNotEqual(p_blk.returncode, 0, "blocked FLOCK (blocker present) must fail")
+            lock_failure = f"MainPID {h['hold_pid']} does not hold FLOCK on {h['maint_lock']}"
+            assert_fails(lock_failure, "blocked FLOCK (blocker present) must fail")
 
             # 5b. Blocked FLOCK lock (MODE ends with *)
             h["write_state"](
@@ -2444,8 +2815,7 @@ class TestVerifySessions(unittest.TestCase):
                     ]
                 }
             )
-            p_blk_star = subprocess.run(cmd, env=h["env"], capture_output=True, text=True)
-            self.assertNotEqual(p_blk_star.returncode, 0, "blocked FLOCK (mode*) must fail")
+            assert_fails(lock_failure, "blocked FLOCK (mode*) must fail")
 
             # 6. Wrong lock holder PID
             h["write_state"](
@@ -2461,8 +2831,7 @@ class TestVerifySessions(unittest.TestCase):
                     ]
                 }
             )
-            p_lock = subprocess.run(cmd, env=h["env"], capture_output=True, text=True)
-            self.assertNotEqual(p_lock.returncode, 0, "wrong lock holder PID must fail")
+            assert_fails(lock_failure, "wrong lock holder PID must fail")
 
             # 7. :18010 still listening
             h["write_state"](
@@ -2472,13 +2841,16 @@ class TestVerifySessions(unittest.TestCase):
                     'LISTEN 0      128    127.0.0.1:18010    0.0.0.0:*         users:(("ai-memory-serv",pid=9999,fd=8))\n'
                 )
             )
-            self.assertNotEqual(subprocess.run(cmd, env=h["env"], capture_output=True, text=True).returncode, 0)
+            assert_fails("port 18010 is still listening (pids=[9999])", ":18010 listener must fail")
 
             # 8. :8010 exe is Rust binary
             h["write_state"]()
             h["server_exe"].unlink()
             h["server_exe"].symlink_to(h["rust_bin"])
-            self.assertNotEqual(subprocess.run(cmd, env=h["env"], capture_output=True, text=True).returncode, 0)
+            assert_fails(
+                f":8010 pid {h['server_pid']} exe {str(h['rust_bin'].resolve())!r} != {str(h['real_py'].resolve())!r}",
+                ":8010 Rust exe must fail",
+            )
             h["server_exe"].unlink()
             h["server_exe"].symlink_to(h["real_py"])
 
@@ -2486,7 +2858,9 @@ class TestVerifySessions(unittest.TestCase):
             h["write_state"](
                 server_exec="{ path=/opt/es-memory/bin/current/ai-memory-server ; argv[]=/opt/es-memory/bin/current/ai-memory-server ; ignore_errors=no }"
             )
-            self.assertNotEqual(subprocess.run(cmd, env=h["env"], capture_output=True, text=True).returncode, 0)
+            assert_fails(
+                ":8010 unit memory-mcp-v2.service ExecStart is not uvicorn server:app", ":8010 non-uvicorn unit must fail"
+            )
 
             # 10. Two ExecStart blocks on memory-session-maint.service
             h["write_state"](
@@ -2497,10 +2871,12 @@ class TestVerifySessions(unittest.TestCase):
                     "argv[]=/opt/es-memory/venv/bin/python /opt/es-memory/app-v2/sessions_maint.py run ; ignore_errors=no }"
                 )
             )
-            self.assertNotEqual(subprocess.run(cmd, env=h["env"], capture_output=True, text=True).returncode, 0)
+            assert_fails(
+                "memory-session-maint.service ExecStart must have exactly 1 Python entry", "two maint ExecStart must fail"
+            )
 
-    def test_f6_self_check_lock_probe(self):
-        """F6 / Finding 13: self-check never calls ccs ingest; requires lock marker or reports not_tested."""
+    def test_f6_self_check_lock_untested(self):
+        """R2-1: self-check never runs a ccs lock subcommand; flock_exclusion is always not_tested."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             share_dir = tmp / "share"
@@ -2516,56 +2892,46 @@ class TestVerifySessions(unittest.TestCase):
             real_file = tmp / "sample.jsonl"
             real_file.write_text('{"x":1}\n', encoding="utf-8")
             st = os.lstat(real_file)
-            lock_file = tmp / "lock"
-            ingest_marker = tmp / "ingest-was-called"
+            argv_log = tmp / "ccs-argv.log"
 
-            # Fake python ccs supporting _check-lock (never allows ingest to be called)
+            # Fake ccs: knows only the subcommands real ccs has; logs every invocation.
             py_ccs = tmp / "ccs-py"
             py_ccs.write_text(
                 f"#!{sys.executable}\n"
-                "import fcntl, sys\n"
-                "from pathlib import Path\n"
-                "if len(sys.argv) > 1 and sys.argv[1] == 'ingest':\n"
-                f"    Path({str(ingest_marker)!r}).write_text('called')\n"
-                "    sys.exit(99)\n"
-                "if len(sys.argv) > 1 and sys.argv[1] == '_check-lock':\n"
-                f"    fh = open({str(lock_file)!r}, 'a+')\n"
-                "    try:\n"
-                "        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-                "    except BlockingIOError:\n"
-                "        print('lock held, skipped')\n"
-                "        sys.exit(0)\n"
-                "    print('lock acquired')\n"
-                "    sys.exit(1)\n"
+                "import sys\n"
+                f"open({str(argv_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
                 "sys.exit(2)\n",
                 encoding="utf-8",
             )
             py_ccs.chmod(0o755)
 
+            def run(state: Path, ccs: Path, *extra: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [
+                        str(VERIFY_SESSIONS),
+                        "self-check",
+                        "--state-file",
+                        str(state),
+                        "--ccs-bin",
+                        str(ccs),
+                        "--share-dir",
+                        str(share_dir),
+                        "--hmac-key-file",
+                        str(hmac_key),
+                        *extra,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
             # 1. Empty state.json fails without --allow-empty-state
             sf_empty = tmp / "state-empty.json"
             sf_empty.write_text(json.dumps({"version": 1, "files": {}}), encoding="utf-8")
-            p_empty = subprocess.run(
-                [
-                    str(VERIFY_SESSIONS),
-                    "self-check",
-                    "--state-file",
-                    str(sf_empty),
-                    "--ccs-lock",
-                    str(lock_file),
-                    "--ccs-bin",
-                    str(py_ccs),
-                    "--share-dir",
-                    str(share_dir),
-                    "--hmac-key-file",
-                    str(hmac_key),
-                ],
-                capture_output=True,
-                text=True,
-            )
+            p_empty = run(sf_empty, py_ccs, "--skip-lock-test")
             self.assertNotEqual(p_empty.returncode, 0)
+            self.assertIn("state.json has 0 entries", " ".join(json.loads(p_empty.stdout)["failures"]))
 
-            # 2. Plan §5.7 3 mandatory state.json samples + _check-lock marker -> PASSES and NEVER calls ingest
+            # 2. Plan §5.7 mandatory samples: without --skip-lock-test the untested lock fails the run
             sf_good = tmp / "state-good.json"
             sf_good.write_text(
                 json.dumps(
@@ -2586,33 +2952,31 @@ class TestVerifySessions(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            p_good = subprocess.run(
+            p_strict = run(sf_good, py_ccs)
+            self.assertEqual(p_strict.returncode, 1, p_strict.stdout)
+            out_strict = json.loads(p_strict.stdout)
+            self.assertIs(out_strict["ok"], False)
+            self.assertEqual(out_strict["checks"]["flock_exclusion"], "not_tested")
+            self.assertEqual(out_strict["untested"], ["flock_exclusion"])
+            self.assertEqual(
+                out_strict["failures"],
                 [
-                    str(VERIFY_SESSIONS),
-                    "self-check",
-                    "--state-file",
-                    str(sf_good),
-                    "--ccs-lock",
-                    str(lock_file),
-                    "--ccs-bin",
-                    str(py_ccs),
-                    "--share-dir",
-                    str(share_dir),
-                    "--hmac-key-file",
-                    str(hmac_key),
+                    "flock_exclusion: not_tested (ccs has no non-mutating lock probe; "
+                    "pass --skip-lock-test to accept a partial result)"
                 ],
-                capture_output=True,
-                text=True,
             )
-            self.assertEqual(p_good.returncode, 0, f"{p_good.stdout} {p_good.stderr}")
-            self.assertFalse(ingest_marker.exists(), "self-check must NEVER call production `ccs ingest`")
-            out_good = json.loads(p_good.stdout)
-            self.assertTrue(out_good["ok"])
-            self.assertIs(out_good["checks"]["flock_exclusion"], True)
-            self.assertEqual(out_good["engine"], "python")
-            self.assertEqual(out_good["pin"], pin)
-            self.assertEqual(out_good["entries_checked"], 2)
-            self.assertNotIn("super-secret-hmac-key-never-print", p_good.stdout + p_good.stderr)
+
+            # 3. --skip-lock-test: ok is "partial", untested is top-level, exit 0
+            p_skip = run(sf_good, py_ccs, "--skip-lock-test")
+            self.assertEqual(p_skip.returncode, 0, f"{p_skip.stdout} {p_skip.stderr}")
+            out_skip = json.loads(p_skip.stdout)
+            self.assertEqual(out_skip["ok"], "partial")
+            self.assertEqual(out_skip["untested"], ["flock_exclusion"])
+            self.assertEqual(out_skip["checks"]["flock_exclusion"], "not_tested")
+            self.assertEqual(out_skip["engine"], "python")
+            self.assertEqual(out_skip["pin"], pin)
+            self.assertEqual(out_skip["entries_checked"], 2)
+            self.assertNotIn("super-secret-hmac-key-never-print", p_skip.stdout + p_skip.stderr)
 
             # Sample (c): matching dev & inode with missing offset -> FAILS
             sf_bad_offset = tmp / "state-bad-offset.json"
@@ -2625,112 +2989,15 @@ class TestVerifySessions(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertNotEqual(
-                subprocess.run(
-                    [
-                        str(VERIFY_SESSIONS),
-                        "self-check",
-                        "--state-file",
-                        str(sf_bad_offset),
-                        "--ccs-lock",
-                        str(lock_file),
-                        "--ccs-bin",
-                        str(py_ccs),
-                        "--share-dir",
-                        str(share_dir),
-                        "--hmac-key-file",
-                        str(hmac_key),
-                    ],
-                    capture_output=True,
-                    text=True,
-                ).returncode,
-                0,
-            )
+            self.assertNotEqual(run(sf_bad_offset, py_ccs, "--skip-lock-test").returncode, 0)
 
-            # 3. ccs that exits 0 WITHOUT distinguishing marker (ignoring lock!) -> MUST FAIL
-            silent_ccs = tmp / "ccs-silent-noop"
-            silent_ccs.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            silent_ccs.chmod(0o755)
-            p_silent = subprocess.run(
-                [
-                    str(VERIFY_SESSIONS),
-                    "self-check",
-                    "--state-file",
-                    str(sf_good),
-                    "--ccs-lock",
-                    str(lock_file),
-                    "--ccs-bin",
-                    str(silent_ccs),
-                    "--share-dir",
-                    str(share_dir),
-                    "--hmac-key-file",
-                    str(hmac_key),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(p_silent.returncode, 0, f"exit 0 without marker must fail: {p_silent.stdout}")
-
-            # 4. Installed ccs WITHOUT _check-lock mode (exits 2 usage error):
-            #    - without --skip-lock-test -> FAILS with flock_exclusion="not_tested"
-            #    - with --skip-lock-test -> PASSES with flock_exclusion="not_tested"
-            no_mode_ccs = tmp / "ccs-no-lock-mode"
-            no_mode_ccs.write_text(
-                "#!/usr/bin/env bash\necho 'error: unrecognized subcommand _check-lock' >&2\nexit 2\n",
-                encoding="utf-8",
-            )
-            no_mode_ccs.chmod(0o755)
-            p_nt_fail = subprocess.run(
-                [
-                    str(VERIFY_SESSIONS),
-                    "self-check",
-                    "--state-file",
-                    str(sf_good),
-                    "--ccs-lock",
-                    str(lock_file),
-                    "--ccs-bin",
-                    str(no_mode_ccs),
-                    "--share-dir",
-                    str(share_dir),
-                    "--hmac-key-file",
-                    str(hmac_key),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(p_nt_fail.returncode, 0, f"missing lock mode must fail without --skip-lock-test: {p_nt_fail.stdout}")
-            self.assertEqual(json.loads(p_nt_fail.stdout)["checks"]["flock_exclusion"], "not_tested")
-
-            p_nt_skip = subprocess.run(
-                [
-                    str(VERIFY_SESSIONS),
-                    "self-check",
-                    "--state-file",
-                    str(sf_good),
-                    "--ccs-lock",
-                    str(lock_file),
-                    "--ccs-bin",
-                    str(no_mode_ccs),
-                    "--share-dir",
-                    str(share_dir),
-                    "--hmac-key-file",
-                    str(hmac_key),
-                    "--skip-lock-test",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(p_nt_skip.returncode, 0, f"{p_nt_skip.stdout} {p_nt_skip.stderr}")
-            out_skip = json.loads(p_nt_skip.stdout)
-            self.assertTrue(out_skip["ok"])
-            self.assertEqual(out_skip["checks"]["flock_exclusion"], "not_tested")
-
-            # 5. Rust launcher: matching pin + _conformance redact parity + _check-lock -> PASSES; mismatch -> FAILS
+            # 4. Rust launcher: matching pin + _conformance redact parity -> partial pass; pin mismatch -> FAILS
             rust_bin = share_dir / "bin" / f"ccs-{pin}"
             rust_bin.parent.mkdir(parents=True)
             rust_bin.write_text(
                 f"#!{sys.executable}\n"
-                "import fcntl, json, sys\n"
+                "import json, sys\n"
+                f"open({str(argv_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
                 f"sys.path.insert(0, {str(share_dir / 'ccs')!r})\n"
                 "import session_redact\n"
                 "if sys.argv[1:4] == ['_conformance', 'redact', '--requests']:\n"
@@ -2739,14 +3006,6 @@ class TestVerifySessions(unittest.TestCase):
                 "        out, counts = session_redact.redact_text(req['input'], b'test-key-not-a-secret')\n"
                 "        print(json.dumps({'out': out, 'counts': counts}))\n"
                 "    sys.exit(0)\n"
-                "if sys.argv[1:2] == ['_check-lock']:\n"
-                f"    fh = open({str(lock_file)!r}, 'a+')\n"
-                "    try:\n"
-                "        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-                "    except BlockingIOError:\n"
-                "        print('lock held, skipped')\n"
-                "        sys.exit(0)\n"
-                "    sys.exit(1)\n"
                 "sys.exit(2)\n",
                 encoding="utf-8",
             )
@@ -2755,50 +3014,170 @@ class TestVerifySessions(unittest.TestCase):
             rust_launcher.write_text(f'#!/bin/sh\nexec "{rust_bin}" "$@"\n', encoding="utf-8")
             rust_launcher.chmod(0o755)
 
-            p_rust_ok = subprocess.run(
-                [
-                    str(VERIFY_SESSIONS),
-                    "self-check",
-                    "--state-file",
-                    str(sf_good),
-                    "--ccs-lock",
-                    str(lock_file),
-                    "--ccs-bin",
-                    str(rust_launcher),
-                    "--share-dir",
-                    str(share_dir),
-                    "--hmac-key-file",
-                    str(hmac_key),
-                ],
-                capture_output=True,
-                text=True,
-            )
+            p_rust_ok = run(sf_good, rust_launcher, "--skip-lock-test")
             self.assertEqual(p_rust_ok.returncode, 0, f"{p_rust_ok.stdout} {p_rust_ok.stderr}")
-            self.assertEqual(json.loads(p_rust_ok.stdout)["engine"], "rust")
+            out_rust = json.loads(p_rust_ok.stdout)
+            self.assertEqual(out_rust["engine"], "rust")
+            self.assertEqual(out_rust["ok"], "partial")
 
             (share_dir / "DEPLOYED_SHA").write_text("b" * 40 + "\n", encoding="utf-8")
-            self.assertNotEqual(
-                subprocess.run(
+            self.assertNotEqual(run(sf_good, rust_launcher, "--skip-lock-test").returncode, 0)
+
+            # self-check only ever ran the conformance subcommand; never ingest or a lock mode.
+            invoked = argv_log.read_text(encoding="utf-8").splitlines() if argv_log.exists() else []
+            self.assertEqual(sorted(set(invoked)), ["_conformance redact --requests"], invoked)
+
+
+    def test_r2_3_check_hold_ignores_tool_overrides_without_gate(self):
+        """R2-3: SS=<fake> (and the other overrides) are ignored unless VERIFY_SESSIONS_TEST=1."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            h = _make_check_hold_harness(tmp)
+            fake_marker = tmp / "fake-ss-called"
+            marked_ss = tmp / "marked-ss"
+            marked_ss.write_text(f"#!/usr/bin/env bash\ntouch {json.dumps(str(fake_marker))}\nexit 0\n", encoding="utf-8")
+            marked_ss.chmod(0o755)
+            host_marker = tmp / "host-ss-called"
+            safe_bin = tmp / "safe_bin"
+            safe_bin.mkdir()
+            for tool in ("systemctl", "lslocks"):
+                (safe_bin / tool).write_text("#!/usr/bin/env bash\nexit 42\n", encoding="utf-8")
+                (safe_bin / tool).chmod(0o755)
+            (safe_bin / "ss").write_text(
+                f"#!/usr/bin/env bash\ntouch {json.dumps(str(host_marker))}\nexit 42\n", encoding="utf-8"
+            )
+            (safe_bin / "ss").chmod(0o755)
+            cmd = [str(VERIFY_SESSIONS), "check-hold", "--no-hold-lock"]
+
+            ungated = dict(h["env"], SS=str(marked_ss), PATH=f"{safe_bin}:{os.environ['PATH']}")
+            ungated.pop("VERIFY_SESSIONS_TEST")
+            res = subprocess.run(cmd, env=ungated, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1, res.stdout)
+            self.assertFalse(fake_marker.exists(), "SS override honoured without VERIFY_SESSIONS_TEST=1")
+            self.assertTrue(host_marker.exists(), "default ss on PATH was not used")
+            self.assertIn("ss -ltnp failed", json.loads(res.stdout)["failures"])
+
+            # Positive control: with the gate the same override is used.
+            gated = dict(ungated, VERIFY_SESSIONS_TEST="1")
+            subprocess.run(cmd, env=gated, capture_output=True, text=True)
+            self.assertTrue(fake_marker.exists(), "SS override must be honoured with VERIFY_SESSIONS_TEST=1")
+
+    def test_r2_8_masked_sha_counts_and_redact_version(self):
+        """R2-8: masked_sha_compared counts comparisons; redact_version mismatches are errors unless --allow-unmasked."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            share_dir = tmp / "share"
+            (share_dir / "ccs").mkdir(parents=True)
+            shutil.copy2(REPO_REDACT, share_dir / "ccs" / "session_redact.py")
+            hmac_key = tmp / "hmac.key"
+            hmac_key.write_text("test-hmac-key-r2-8\n", encoding="utf-8")
+
+            main_f = tmp / "s1.jsonl"
+            main_f.write_bytes(b'{"a":1}\n' * 5)
+            st = os.lstat(main_f)
+            tr_dir = tmp / "s1" / "tool-results"
+            tr_dir.mkdir(parents=True)
+            raw_content = b"plain tool output"
+            (tr_dir / "t1.txt").write_bytes(raw_content)
+            raw_sha = hashlib.sha256(raw_content).hexdigest()
+            state_file = tmp / "state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "files": {
+                            str(main_f): {
+                                "session_key": "sk_1",
+                                "dev": st.st_dev,
+                                "inode": st.st_ino,
+                                "offset": st.st_size,
+                                "generation": 0,
+                                "blobs": {"t1.txt": raw_sha},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            writes_file = tmp / "writes.json"
+            writes_file.write_text(json.dumps({"session_keys": ["sk_1"]}), encoding="utf-8")
+
+            def run(redact_version, side_files: bool, *extra: str) -> tuple[int, dict]:
+                chunks = [{"generation": 0, "offset": 0, "end_offset": st.st_size}]
+                if side_files:
+                    chunks.append({"name": "t1.txt", "sha256": "0" * 64, "bytes": len(raw_content)})
+                rec = {
+                    "host": "pro-dev",
+                    "jsonl_path": str(main_f),
+                    "archived": True,
+                    "archive_complete": True,
+                    "archive_chunks": chunks,
+                }
+                if redact_version is not None:
+                    rec["redact_version"] = redact_version
+                baseline_file = tmp / "baseline.json"
+                baseline_file.write_text(json.dumps({"sk_1": rec}), encoding="utf-8")
+                res = subprocess.run(
                     [
                         str(VERIFY_SESSIONS),
-                        "self-check",
+                        "check-source",
+                        str(writes_file),
+                        "--baseline",
+                        str(baseline_file),
                         "--state-file",
-                        str(sf_good),
-                        "--ccs-lock",
-                        str(lock_file),
-                        "--ccs-bin",
-                        str(rust_launcher),
+                        str(state_file),
                         "--share-dir",
                         str(share_dir),
                         "--hmac-key-file",
                         str(hmac_key),
+                        *extra,
                     ],
                     capture_output=True,
                     text=True,
-                ).returncode,
-                0,
-            )
+                )
+                return res.returncode, json.loads(res.stdout)
 
+            ruleset = vs._load_session_redact_module(share_dir)[0].RULESET_VERSION
+
+            # Matching redact_version: one comparison ran.
+            rc, out = run(ruleset, True)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out["masked_sha_compared"], 1)
+            self.assertIs(out["masked_sha_checked"], True)
+            self.assertEqual(out["redact_version_mismatches"], [])
+            self.assertEqual(len(out["sha256_mismatches"]), 1)
+
+            # Mismatched or absent redact_version: not compared, counted, and an error.
+            for bad_version in ("r0", None):
+                rc, out = run(bad_version, True)
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(out["masked_sha_compared"], 0)
+                self.assertIs(out["masked_sha_checked"], False)
+                self.assertEqual(
+                    out["redact_version_mismatches"],
+                    [
+                        {
+                            "session_key": "sk_1",
+                            "name": "t1.txt",
+                            "baseline_redact_version": bad_version,
+                            "ruleset_version": ruleset,
+                        }
+                    ],
+                )
+                self.assertIn(
+                    f"masked_sha256 not compared for 1 side file(s): baseline redact_version differs from "
+                    f"ruleset {ruleset!r}; pass --allow-unmasked to override",
+                    out["errors"],
+                )
+                rc_allow, out_allow = run(bad_version, True, "--allow-unmasked")
+                self.assertEqual(rc_allow, 0, out_allow)
+                self.assertNotIn("errors", out_allow)
+
+            # No baseline side files: nothing compared, not claimed as checked, not an error.
+            rc, out = run(ruleset, False)
+            self.assertEqual(out["masked_sha_compared"], 0)
+            self.assertIs(out["masked_sha_checked"], False)
+            self.assertEqual(out["masked_sha_skip_reason"], "no baseline side file was comparable")
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

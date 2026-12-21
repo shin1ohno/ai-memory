@@ -8,11 +8,14 @@ Subcommands (also accepted with a leading `--`, e.g. `--mark-cut`):
   list-writes         Verify single-shard index and list journal union ES _seq_no session_keys.
   check-source        Verify source-host files, state.json, and tool-results against baseline B.
   extract-memory-docs Extract memory doc IDs written/superseded/derived since --since (plan §4.2).
-  self-check          Validate state.json schema, redactor+key, engine/pin parity, and lock probe.
+  self-check          Validate state.json schema, redactor+key and engine/pin parity; the ccs lock
+                      exclusion stays untested (ok="partial" with --skip-lock-test).
   check-canary-env    Verify canary runtime env isolates indices, journal, and archive prefix.
   check-v4-env        Verify standby v2-py runtime env uses voyage-4-large and -v4 indices.
 
 Credentials (ES_PASSWORD) are read from environment variables only, never CLI argv.
+check-hold honours SYSTEMCTL, LSLOCKS, SS, PROC_ROOT and VENV_PYTHON only when
+VERIFY_SESSIONS_TEST=1 (tests); otherwise it always runs the host tools.
 """
 
 from __future__ import annotations
@@ -20,7 +23,6 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -78,7 +80,6 @@ TOOL_RESULT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 TOOL_RESULT_MAX_BYTES = 4 * 1024 * 1024
 CONFORMANCE_TEST_KEY = b"test-key-not-a-secret"
 CONFORMANCE_SAMPLE = "token ghp_0123456789abcdef0123456789abcdef0123 end"
-LOCK_HELD_MARKER = "lock held, skipped"
 RUST_PIN_RE = re.compile(r"bin/ccs-([0-9a-f]{7,40})\b")
 RUST_BIN_NAME_RE = re.compile(r"^ccs-([0-9a-f]{7,40})$")
 CGROUP_SERVICE_RE = re.compile(r"([^/\s]+\.service)")
@@ -554,18 +555,23 @@ def cmd_check_source(args: argparse.Namespace) -> int:
     redactor = None
     hmac_key = None
     ruleset_version = None
-    masked_sha_checked = False
-    masked_sha_skip_reason: str | None = None
+    redactor_loaded = False
+    redactor_skip_reason: str | None = None
     if args.share_dir and args.hmac_key_file:
         try:
             redactor, _ = _load_session_redact_module(Path(args.share_dir).expanduser())
             hmac_key = redactor.load_key(str(Path(args.hmac_key_file).expanduser()))
             ruleset_version = getattr(redactor, "RULESET_VERSION", None)
-            masked_sha_checked = True
+            redactor_loaded = True
         except Exception as exc:
-            masked_sha_skip_reason = f"{exc.__class__.__name__}: {exc}"
+            redactor_skip_reason = f"{exc.__class__.__name__}: {exc}"
     else:
-        masked_sha_skip_reason = "share-dir or hmac-key-file not provided"
+        redactor_skip_reason = "share-dir or hmac-key-file not provided"
+    # One baseline side file whose blob is in state.json is one masked-sha candidate:
+    # it is either compared or counted as a redact_version mismatch / unmaskable.
+    masked_sha_compared = 0
+    redact_version_mismatches: list[dict] = []
+    masked_sha_unmaskable: list[dict] = []
 
     missing_source: list[str] = []
     reasons: dict[str, list[str]] = {}
@@ -669,21 +675,30 @@ def cmd_check_source(args: argparse.Namespace) -> int:
                         continue
                     if blob_name not in b_sides:
                         missing_in_b_blobs.append(blob_name)
-                    elif (
-                        ruleset_version is not None
-                        and b_redact_ver == ruleset_version
-                        and "masked_sha256" in e_map[blob_name]
-                        and b_sides[blob_name].get("sha256")
-                        and e_map[blob_name]["masked_sha256"] != b_sides[blob_name]["sha256"]
-                    ):
-                        sha256_mismatches.append(
+                    elif not redactor_loaded or not b_sides[blob_name].get("sha256"):
+                        continue
+                    elif b_redact_ver != ruleset_version:
+                        redact_version_mismatches.append(
                             {
                                 "session_key": sk,
                                 "name": blob_name,
-                                "expected_sha256": e_map[blob_name]["masked_sha256"],
-                                "baseline_sha256": b_sides[blob_name]["sha256"],
+                                "baseline_redact_version": b_redact_ver,
+                                "ruleset_version": ruleset_version,
                             }
                         )
+                    elif "masked_sha256" not in e_map[blob_name]:
+                        masked_sha_unmaskable.append({"session_key": sk, "name": blob_name})
+                    else:
+                        masked_sha_compared += 1
+                        if e_map[blob_name]["masked_sha256"] != b_sides[blob_name]["sha256"]:
+                            sha256_mismatches.append(
+                                {
+                                    "session_key": sk,
+                                    "name": blob_name,
+                                    "expected_sha256": e_map[blob_name]["masked_sha256"],
+                                    "baseline_sha256": b_sides[blob_name]["sha256"],
+                                }
+                            )
 
             # Plan §5.7 step 4 cross-check for archived=false / missing main chunks
             unreadable = bool(b.get("unreadable", False))
@@ -728,17 +743,37 @@ def cmd_check_source(args: argparse.Namespace) -> int:
         errors.append(f"accounting mismatch: checked({checked}) + skipped({skipped}) != total({len(session_keys)})")
     if checked == 0 and not args.allow_empty:
         errors.append("0 sessions checked (empty list or all skipped by --host; pass --allow-empty to override)")
-    if baseline is not None and checked > 0 and not masked_sha_checked and not args.allow_unmasked:
-        errors.append(
-            f"masked_sha256 comparison was skipped ({masked_sha_skip_reason}); pass --allow-unmasked to override"
-        )
+    masked_sha_checked = masked_sha_compared > 0
+    masked_sha_skip_reason: str | None = None
+    if not redactor_loaded:
+        masked_sha_skip_reason = redactor_skip_reason
+    elif not masked_sha_checked:
+        masked_sha_skip_reason = "no baseline side file was comparable"
+    if not args.allow_unmasked and baseline is not None and checked > 0:
+        if not redactor_loaded:
+            errors.append(
+                f"masked_sha256 comparison was skipped ({redactor_skip_reason}); pass --allow-unmasked to override"
+            )
+        if redact_version_mismatches:
+            errors.append(
+                f"masked_sha256 not compared for {len(redact_version_mismatches)} side file(s): baseline "
+                f"redact_version differs from ruleset {ruleset_version!r}; pass --allow-unmasked to override"
+            )
+        if masked_sha_unmaskable:
+            errors.append(
+                f"masked_sha256 not compared for {len(masked_sha_unmaskable)} side file(s): not UTF-8; "
+                "pass --allow-unmasked to override"
+            )
 
     out: dict = {
         "checked": checked,
         "skipped": skipped,
         "total_input": len(session_keys),
         "masked_sha_checked": masked_sha_checked,
+        "masked_sha_compared": masked_sha_compared,
         "masked_sha_skip_reason": masked_sha_skip_reason,
+        "redact_version_mismatches": redact_version_mismatches,
+        "masked_sha_unmaskable": masked_sha_unmaskable,
         "missing_source": sorted(missing_source),
         "reasons": reasons,
         "resend_candidates": sorted(resend_candidates),
@@ -1005,13 +1040,31 @@ def _parse_ss_listening_ports(ss_output: str) -> dict[int, list[int]]:
     return ports
 
 
+CHECK_HOLD_TOOL_DEFAULTS = {
+    "SYSTEMCTL": "systemctl",
+    "LSLOCKS": "lslocks",
+    "SS": "ss",
+    "PROC_ROOT": "/proc",
+    "VENV_PYTHON": DEFAULT_VENV_PYTHON,
+}
+
+
+def _check_hold_tools() -> dict[str, str]:
+    """Return the tools check-hold runs. check-hold is rollback-l1's exit gate, so
+    environment overrides apply only under VERIFY_SESSIONS_TEST=1 (tests)."""
+    if os.environ.get("VERIFY_SESSIONS_TEST") != "1":
+        return dict(CHECK_HOLD_TOOL_DEFAULTS)
+    return {k: os.environ.get(k, v) for k, v in CHECK_HOLD_TOOL_DEFAULTS.items()}
+
+
 def cmd_check_hold(args: argparse.Namespace) -> int:
     failures: list[str] = []
-    systemctl = os.environ.get("SYSTEMCTL", "systemctl")
-    lslocks_bin = os.environ.get("LSLOCKS", "lslocks")
-    ss_bin = os.environ.get("SS", "ss")
-    proc_root = Path(os.environ.get("PROC_ROOT", "/proc"))
-    venv_python = os.environ.get("VENV_PYTHON", DEFAULT_VENV_PYTHON)
+    tools = _check_hold_tools()
+    systemctl = tools["SYSTEMCTL"]
+    lslocks_bin = tools["LSLOCKS"]
+    ss_bin = tools["SS"]
+    proc_root = Path(tools["PROC_ROOT"])
+    venv_python = tools["VENV_PYTHON"]
     proxy_unit = args.proxy_unit
 
     main_pid = None
@@ -1312,54 +1365,16 @@ def cmd_self_check(args: argparse.Namespace) -> int:
         if engine_ok:
             checks["engine_and_pin"] = True
 
-    # 4. Non-mutating flock exclusion probe (F6): NEVER invoke production `ccs ingest`.
-    #    Require a lock-only `_check-lock` subcommand emitting LOCK_HELD_MARKER;
-    #    if the installed ccs has no such mode, report `not_tested` and fail unless --skip-lock-test.
-    if ccs_bin is not None and ccs_bin.is_file() and os.access(ccs_bin, os.X_OK):
-        lock_path = Path(args.ccs_lock).expanduser()
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with lock_path.open("a+") as lk:
-                try:
-                    fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    failures.append(f"ccs lock {lock_path} is already held by another process")
-                else:
-                    try:
-                        p = subprocess.run(
-                            [str(ccs_bin), "_check-lock"],
-                            capture_output=True,
-                            text=True,
-                            timeout=15,
-                        )
-                        combined = f"{p.stdout}\n{p.stderr}"
-                        if p.returncode == 0:
-                            if LOCK_HELD_MARKER in combined:
-                                checks["flock_exclusion"] = True
-                            else:
-                                checks["flock_exclusion"] = False
-                                failures.append(
-                                    f"ccs _check-lock exited 0 without distinguishing marker {LOCK_HELD_MARKER!r}"
-                                )
-                        elif p.returncode == 2 or any(
-                            tok in combined.lower()
-                            for tok in ("unrecognized", "unknown", "invalid choice", "usage:")
-                        ):
-                            checks["flock_exclusion"] = "not_tested"
-                            if not args.skip_lock_test:
-                                failures.append(
-                                    "flock_exclusion: not_tested (installed ccs lacks _check-lock mode; "
-                                    "pass --skip-lock-test to override)"
-                                )
-                        else:
-                            checks["flock_exclusion"] = False
-                            failures.append(f"ccs _check-lock failed under held lock (exit {p.returncode})")
-                    except (OSError, subprocess.TimeoutExpired) as exc:
-                        failures.append(f"ccs _check-lock execution failed: {exc}")
-                    finally:
-                        fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
-        except OSError as exc:
-            failures.append(f"failed opening ccs lock {lock_path}: {exc}")
+    # 4. flock exclusion: neither ccs (Python or Rust) has a non-mutating lock-only
+    #    mode, and `ccs ingest` must never run here, so the exclusion is not tested.
+    #    The ccs lock probe is a session-search follow-up; until it exists, the
+    #    check fails unless --skip-lock-test accepts a partial result.
+    checks["flock_exclusion"] = "not_tested"
+    if not args.skip_lock_test:
+        failures.append(
+            "flock_exclusion: not_tested (ccs has no non-mutating lock probe; "
+            "pass --skip-lock-test to accept a partial result)"
+        )
 
     def _check_passed(k: str, v: bool | str) -> bool:
         if v is True:
@@ -1369,8 +1384,13 @@ def cmd_self_check(args: argparse.Namespace) -> int:
         return False
 
     all_ok = (not failures) and bool(checks) and all(_check_passed(k, v) for k, v in checks.items())
+    untested = sorted(k for k, v in checks.items() if v == "not_tested")
+    ok_value: bool | str = all_ok
+    if all_ok and untested:
+        ok_value = "partial"
     out = {
-        "ok": all_ok,
+        "ok": ok_value,
+        "untested": untested,
         "engine": engine,
         "pin": pin,
         "ruleset_version": ruleset_version,
@@ -1415,6 +1435,7 @@ def cmd_check_canary_env(args: argparse.Namespace) -> int:
             failures.append(f"{var} must start with {prefix!r} (got {val!r})")
 
     secret = os.environ.get("PROXY_SHARED_SECRET", "").strip()
+    prod_secret_checked = False
     if not secret:
         failures.append("PROXY_SHARED_SECRET must be set to a canary-only secret")
     elif args.prod_secret_file:
@@ -1423,8 +1444,10 @@ def cmd_check_canary_env(args: argparse.Namespace) -> int:
             failures.append(f"--prod-secret-file is unreadable: {args.prod_secret_file}")
         elif not prod_secret:
             failures.append(f"--prod-secret-file has no PROXY_SHARED_SECRET key: {args.prod_secret_file}")
-        elif prod_secret == secret:
-            failures.append("PROXY_SHARED_SECRET must not match production proxy-secret.env")
+        else:
+            prod_secret_checked = True
+            if prod_secret == secret:
+                failures.append("PROXY_SHARED_SECRET must not match production proxy-secret.env")
 
     backend = os.environ.get("SESSION_ARCHIVE_BACKEND", "").strip()
     policy_raw = os.environ.get("SESSION_SCOPE_POLICY", "").strip()
@@ -1472,12 +1495,13 @@ def cmd_check_canary_env(args: argparse.Namespace) -> int:
             )
 
     if failures:
-        print(json.dumps({"ok": False, "failures": failures}))
+        print(json.dumps({"ok": False, "prod_secret_checked": prod_secret_checked, "failures": failures}))
         return 1
     print(
         json.dumps(
             {
                 "ok": True,
+                "prod_secret_checked": prod_secret_checked,
                 "archive_backend": backend or "unset",
                 "canary_prefix": prefix,
                 "canary_host": canary_host,
@@ -1557,7 +1581,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     sc = sub.add_parser("self-check")
     sc.add_argument("--state-file", default="~/.claude/session-search/state.json")
-    sc.add_argument("--ccs-lock", default="~/.claude/session-search/lock")
     sc.add_argument("--ccs-bin", default="~/.local/bin/ccs")
     sc.add_argument("--share-dir", default="~/.local/share/session-search")
     sc.add_argument("--hmac-key-file", default="~/.config/session-search/hmac.key")
