@@ -182,6 +182,7 @@ class Op:
         self.body = body
         self.name = name
         self.at = time.monotonic()
+        self.wall_ts = time.time()
         self.status = None
         self.problem = None         # signature / token problem, None when fine
 
@@ -349,12 +350,14 @@ class FakeArchive:
         with self.lock:
             return [o for o in self.ops if pred(o)]
 
-    def hold(self, op, match=""):
-        """Stop the next `op` request whose object name contains `match`
-        until release(); arrived() waits until it is being held."""
+    def hold(self, op, match="", pred=None):
+        """Stop the next `op` request whose object name contains `match` (and,
+        when given, for which pred(Op) is true; op=None matches any op) until
+        release(); arrived() waits until it is being held. The gate's "held"
+        slot names the held Op once it arrived."""
         with self.lock:
-            self._hold = {"op": op, "match": match, "arrived": threading.Event(),
-                          "go": threading.Event()}
+            self._hold = {"op": op, "match": match, "pred": pred, "arrived": threading.Event(),
+                          "go": threading.Event(), "held": None}
             return self._hold
 
     def release(self):
@@ -376,12 +379,29 @@ class FakeArchive:
     def _gate(self, op):
         with self.lock:
             h = self._hold
-            hit = h is not None and h["op"] == op.op and h["match"] in (op.name or "") \
-                and not h["arrived"].is_set()
+            hit = h is not None and (h["op"] is None or h["op"] == op.op) \
+                and h["match"] in (op.name or "") and not h["arrived"].is_set() \
+                and (h.get("pred") is None or h["pred"](op))
             if hit:
+                h["held"] = op
                 h["arrived"].set()
+            delay = float(self.mode.get("delay", 0.0) or 0.0)
         if hit:
             h["go"].wait(30)
+        if delay > 0:
+            time.sleep(delay)
+        with self.lock:
+            fail_calls = self.mode.get("fail_calls", {}).get(op.op)
+            if fail_calls:
+                n = sum(1 for o in self.ops if o.op == op.op)
+                if n in fail_calls:
+                    return int(self.mode.get("fail_calls_status", 500))
+            fail_match = self.mode.get("fail_match")
+            if fail_match and fail_match[0] == op.op and fail_match[1] in (op.name or ""):
+                if not self.mode.get("fail_match_once"):
+                    return int(fail_match[2])
+                self.mode.pop("fail_match", None)
+                return int(fail_match[2])
         return self.mode.get("fail", {}).get(op.op)
 
     def _s3(self, h, method, raw_path, headers, body):

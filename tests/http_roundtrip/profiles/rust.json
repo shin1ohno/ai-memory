@@ -1,6 +1,16 @@
 {
   "name": "rust",
-  "comment": "The Rust implementation from this checkout (Milestone A: auth-proxy only). Build with `make rust-build` so rust/target/debug/ai-memory-auth-proxy exists. {repo} is the repository root and {port} the port the suite picked. mcp and maint will be added in Milestone B (W4).",
+  "comment": "The Rust implementation from this checkout (auth-proxy, ai-memory-server, ai-memory-session-maint). Build with `make rust-build` so rust/target/debug/* exists. {repo} is the repository root and {port} the port the suite picked. maint is the session-maint CLI; the suite appends its arguments.",
+  "mcp": {
+    "argv": [
+      "{repo}/rust/target/debug/ai-memory-server"
+    ],
+    "cwd": "{repo}",
+    "env": {
+      "HOST": "127.0.0.1",
+      "PORT": "{port}"
+    }
+  },
   "proxy": {
     "argv": [
       "{repo}/rust/target/debug/ai-memory-auth-proxy"
@@ -9,5 +19,11 @@
     "env": {
       "PORT": "{port}"
     }
+  },
+  "maint": {
+    "argv": [
+      "{repo}/rust/target/debug/ai-memory-session-maint"
+    ],
+    "cwd": "{repo}"
   }
 }
