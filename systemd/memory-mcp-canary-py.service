@@ -1,5 +1,5 @@
 [Unit]
-Description=memory-mcp v2 canary server (Python :18012, isolated canary indices)
+Description=memory-mcp v2 canary server (Python :18012, isolated canary indices & archive prefix)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,8 +8,15 @@ Type=simple
 User=root
 Group=root
 WorkingDirectory=/opt/es-memory/app-v2
+# systemd applies Environment= BEFORE EnvironmentFile=, and later EnvironmentFile=
+# entries override earlier ones (systemd.exec(5)). Because memory-v2.env sets
+# SESSION_ARCHIVE_BACKEND=s3 and the production SESSION_SCOPE_POLICY, canary
+# overrides MUST live in the required later file /opt/es-memory/canary.env (no
+# leading '-'): it must set an ephemeral PROXY_SHARED_SECRET and either a
+# host="canary"-only SESSION_SCOPE_POLICY (restricting sessions_archive.object_name
+# to sessions/canary/) or SESSION_ARCHIVE_BACKEND=none.
 EnvironmentFile=/opt/es-memory/memory-v2.env
-EnvironmentFile=-/opt/es-memory/canary-proxy-secret.env
+EnvironmentFile=/opt/es-memory/canary.env
 Environment=FACT_INDEX=rust-canary-fact
 Environment=KNOWLEDGE_INDEX=rust-canary-knowledge
 Environment=EPISODE_INDEX=rust-canary-episode
@@ -17,9 +24,9 @@ Environment=STATS_INDEX=rust-canary-stats
 Environment=ALL_ALIAS=rust-canary-all
 Environment=SESSION_INDEX=rust-canary-session
 Environment=SESSION_MESSAGE_INDEX=rust-canary-session-message
-Environment=SESSION_ARCHIVE_BACKEND=none
 Environment=SHADOW_READONLY=0
 Environment="CLIENT_POLICY=memory-keeper=;monitoring-prober=;memory-mirror=ingest,forget@file-memory;session-search-pro-dev=;session-search-mini=;session-search-neo="
+ExecStartPre=/opt/es-memory/rollback/verify-sessions check-canary-env
 ExecStart=/opt/es-memory/venv/bin/uvicorn server:app --host 127.0.0.1 --port 18012 --workers 1 --no-access-log
 Restart=on-failure
 RestartSec=5

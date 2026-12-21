@@ -1,27 +1,37 @@
 #!/usr/bin/env python3
 """Session and MCP cutover verification / recovery helper (W5).
 
-Subcommands:
+Subcommands (also accepted with a leading `--`, e.g. `--mark-cut`):
   mark-cut            Append {ts, stage, seq_cut} to t_cut.jsonl before W5a.
   mark-mcp-cut        Append {ts, stage, kind} to t_mcp_cut.jsonl before S2R/S3.
-  check-hold          Verify recovery hold lock, L1 effective state, and maint idle.
-  list-writes         List session_keys written since --since from journal (+ ES _seq_no union).
-  extract-memory-docs Extract memory document IDs/metadata written since --since (plan §4.2).
-  self-check          Validate ccs engine parity, state.json schema, and flock exclusion.
+  check-hold          Verify recovery hold lock, L1 effective state, ports, and maint idle.
+  list-writes         List session_keys written since --since from journal union ES _seq_no.
+  check-source        Verify source-host files, state.json, and tool-results against baseline B.
+  extract-memory-docs Extract memory doc IDs written/superseded/derived since --since (plan §4.2).
+  self-check          Validate state.json schema, redactor+key, engine/pin parity, and flock.
+  check-canary-env    Verify canary runtime env isolates indices, journal, and archive prefix.
+
+Credentials (ES_PASSWORD) are read from environment variables only, never CLI argv.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timezone
 import fcntl
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import ssl
+import stat
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -32,11 +42,36 @@ DEFAULT_HOLD_PID = "/run/session-recovery-hold.pid"
 DEFAULT_MAINT_LOCK = "/run/lock/memory-session-maint.lock"
 DEFAULT_SESSION_INDEX = "memory-session-v4"
 DEFAULT_MEMORY_INDICES = "memory-fact-v4,memory-knowledge-v4,memory-episode-v4"
+DEFAULT_VENV_PYTHON = "/opt/es-memory/venv/bin/python"
+DEFAULT_PROD_SECRET_FILE = "/opt/es-memory/proxy-secret.env"
+DEFAULT_CANARY_JOURNAL_DIR = "/var/lib/ai-memory/canary"
+
 EXPECTED_MAINT_ARGV = [
     "/opt/es-memory/venv/bin/python",
     "/opt/es-memory/app-v2/sessions_maint.py",
     "run",
 ]
+EXPECTED_UVICORN_ARGV = [
+    "/opt/es-memory/venv/bin/uvicorn",
+    "server:app",
+]
+CANARY_INDEX_VARS = (
+    "FACT_INDEX",
+    "KNOWLEDGE_INDEX",
+    "EPISODE_INDEX",
+    "STATS_INDEX",
+    "ALL_ALIAS",
+    "SESSION_INDEX",
+    "SESSION_MESSAGE_INDEX",
+)
+TOOL_RESULT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+TOOL_RESULT_MAX_BYTES = 4 * 1024 * 1024
+CONFORMANCE_TEST_KEY = b"test-key-not-a-secret"
+CONFORMANCE_SAMPLE = "token ghp_0123456789abcdef0123456789abcdef0123 end"
+RUST_PIN_RE = re.compile(r"bin/ccs-([0-9a-f]{7,40})\b")
+RUST_BIN_NAME_RE = re.compile(r"^ccs-([0-9a-f]{7,40})$")
+CGROUP_SERVICE_RE = re.compile(r"([^/\s]+\.service)")
+SS_PID_RE = re.compile(r"\bpid=(\d+)\b")
 
 
 def _utc_now_iso() -> str:
@@ -45,12 +80,26 @@ def _utc_now_iso() -> str:
 
 def _parse_iso_ts(raw: str) -> datetime:
     s = raw.strip()
+    if not s:
+        raise ValueError("empty timestamp")
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
     dt = datetime.fromisoformat(s)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt
+    return dt.astimezone(timezone.utc)
+
+
+def _validate_es_url(es_url: str) -> str:
+    raw = (es_url or "").strip()
+    if not raw:
+        raise ValueError("ES_URL (--es-url) is required")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("ES_URL must be an http:// or https:// URL with a hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("ES_URL must not embed credentials; pass ES_PASSWORD via environment")
+    return raw.rstrip("/")
 
 
 def _es_request(
@@ -61,12 +110,11 @@ def _es_request(
     es_password: str = "",
     verify_certs: bool = True,
 ) -> dict:
-    url = es_url.rstrip("/") + path
+    base = _validate_es_url(es_url)
+    url = base + path
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"}
     if es_user and es_password:
-        import base64
-
         token = base64.b64encode(f"{es_user}:{es_password}".encode("utf-8")).decode("ascii")
         headers["Authorization"] = f"Basic {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
@@ -78,8 +126,7 @@ def _es_request(
 
 
 def _query_max_seq_no(es_url: str, index: str, es_user: str, es_password: str, verify_certs: bool) -> int:
-    if not es_url:
-        raise ValueError("ES_URL (--es-url) is required for mark-cut when --seq-cut is omitted")
+    _validate_es_url(es_url)
     body = {
         "size": 1,
         "sort": [{"_seq_no": {"order": "desc"}}],
@@ -91,6 +138,22 @@ def _query_max_seq_no(es_url: str, index: str, es_user: str, es_password: str, v
     if not hits:
         raise ValueError(f"no hits in index {index}; cannot determine seq_cut")
     return int(hits[0]["_seq_no"])
+
+
+def _read_first_seq_cut(t_cut_path: Path) -> int:
+    if not t_cut_path.exists():
+        raise ValueError(f"t_cut file not found: {t_cut_path}")
+    with t_cut_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            rec = json.loads(s)
+            seq_cut = rec.get("seq_cut")
+            if isinstance(seq_cut, bool) or not isinstance(seq_cut, int):
+                raise ValueError(f"first record in {t_cut_path} has no integer seq_cut")
+            return seq_cut
+    raise ValueError(f"t_cut file is empty: {t_cut_path}")
 
 
 def cmd_mark_cut(args: argparse.Namespace) -> int:
@@ -146,12 +209,13 @@ def _es_seq_gt_keys(
     es_user: str,
     es_password: str,
     verify_certs: bool,
+    page_size: int = 500,
 ) -> set[str]:
     keys: set[str] = set()
     search_after = None
     while True:
         body: dict = {
-            "size": 500,
+            "size": page_size,
             "query": {"range": {"_seq_no": {"gt": seq_cut}}},
             "_source": ["session_key"],
             "sort": [{"_seq_no": {"order": "asc"}}],
@@ -166,9 +230,10 @@ def _es_seq_gt_keys(
             sk = hit.get("_source", {}).get("session_key") or hit.get("_id")
             if sk:
                 keys.add(str(sk))
-        search_after = hits[-1].get("sort")
-        if not search_after or len(hits) < 500:
+        next_after = hits[-1].get("sort")
+        if not next_after or next_after == search_after or len(hits) < page_size:
             break
+        search_after = next_after
     return keys
 
 
@@ -184,53 +249,475 @@ def cmd_list_writes(args: argparse.Namespace) -> int:
         print(f"ERROR: missing write journal: {journal}", file=sys.stderr)
         return 1
 
-    keys: set[str] = set()
+    journal_keys: set[str] = set()
     procs = set(args.proc) if args.proc else {"server", "maint"}
-    with journal.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            entry = json.loads(line)
-            ts_raw = entry.get("ts", "")
-            if not ts_raw:
-                continue
-            if _parse_iso_ts(ts_raw) >= since_dt and entry.get("proc") in procs:
-                sk = entry.get("session_key")
-                if sk:
-                    keys.add(str(sk))
+    try:
+        with journal.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                entry = json.loads(line)
+                ts_raw = entry.get("ts", "")
+                if not ts_raw:
+                    continue
+                if _parse_iso_ts(ts_raw) >= since_dt and entry.get("proc") in procs:
+                    sk = entry.get("session_key")
+                    if sk:
+                        journal_keys.add(str(sk))
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: failed reading write journal {journal}: {exc}", file=sys.stderr)
+        return 1
 
-    if args.es_url and args.seq_cut is not None:
+    es_keys: set[str] = set()
+    es_checked = False
+    seq_cut = args.seq_cut
+    if not args.journal_only:
+        if seq_cut is None:
+            try:
+                seq_cut = _read_first_seq_cut(Path(args.t_cut_file))
+            except (OSError, ValueError) as exc:
+                print(
+                    f"ERROR: _seq_no union requires --seq-cut or readable --t-cut-file "
+                    f"(or pass --journal-only explicitly): {exc}",
+                    file=sys.stderr,
+                )
+                return 1
         es_password = os.environ.get("ES_PASSWORD", "")
-        keys |= _es_seq_gt_keys(
-            args.es_url,
-            args.session_index,
-            args.seq_cut,
-            args.es_user,
-            es_password,
-            not args.insecure,
-        )
-
-    sorted_keys = sorted(keys)
-    missing_source: list[str] = []
-    if args.check_source:
-        state_path = Path(args.state_file).expanduser()
-        if not state_path.exists():
-            print(f"ERROR: --check-source state file not found: {state_path}", file=sys.stderr)
+        try:
+            es_keys = _es_seq_gt_keys(
+                args.es_url,
+                args.session_index,
+                seq_cut,
+                args.es_user,
+                es_password,
+                not args.insecure,
+                page_size=args.limit,
+            )
+            es_checked = True
+        except (ValueError, urllib.error.HTTPError, urllib.error.URLError) as exc:
+            print(f"ERROR: ES _seq_no union query failed: {exc}", file=sys.stderr)
             return 1
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-        known_keys = {
-            str(v.get("session_key"))
-            for v in state.get("files", {}).values()
-            if isinstance(v, dict) and v.get("session_key")
-        }
-        missing_source = [k for k in sorted_keys if k not in known_keys]
 
-    out = {"since": args.since, "session_keys": sorted_keys, "count": len(sorted_keys)}
-    if args.check_source:
-        out["missing_source"] = missing_source
+    sorted_keys = sorted(journal_keys | es_keys)
+    out = {
+        "since": args.since,
+        "session_keys": sorted_keys,
+        "count": len(sorted_keys),
+        "es_checked": es_checked,
+        "seq_cut": seq_cut if es_checked else None,
+        "journal_count": len(journal_keys),
+        "es_count": len(es_keys),
+    }
+    print(json.dumps(out))
+    return 0
+
+
+def _load_session_redact_module(share_dir: Path):
+    candidates = [
+        share_dir / "ccs" / "session_redact.py",
+        share_dir / "session_redact.py",
+        share_dir / "vendor" / "memory-mcp" / "session_redact.py",
+    ]
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("_ccs_session_redact", str(path))
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod, path
+    raise FileNotFoundError(f"session_redact.py not found under {share_dir}")
+
+
+def _parse_writes_list(path: Path) -> list[str]:
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        keys: list[str] = []
+        for raw in text.splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            if s.startswith("{"):
+                obj = json.loads(s)
+                sk = obj.get("session_key")
+                if sk:
+                    keys.append(str(sk))
+            else:
+                keys.append(s)
+        return sorted(set(keys))
+    if isinstance(parsed, dict) and isinstance(parsed.get("session_keys"), list):
+        return sorted({str(k) for k in parsed["session_keys"] if k})
+    if isinstance(parsed, list):
+        out: set[str] = set()
+        for item in parsed:
+            if isinstance(item, str) and item:
+                out.add(item)
+            elif isinstance(item, dict) and item.get("session_key"):
+                out.add(str(item["session_key"]))
+        return sorted(out)
+    raise ValueError(f"unsupported writes list format in {path}")
+
+
+def _parse_baseline(path: Path) -> dict[str, dict]:
+    parsed = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(parsed, dict):
+        if "sessions" in parsed and isinstance(parsed["sessions"], dict):
+            return {str(k): v for k, v in parsed["sessions"].items() if isinstance(v, dict)}
+        return {str(k): v for k, v in parsed.items() if isinstance(v, dict)}
+    if isinstance(parsed, list):
+        out: dict[str, dict] = {}
+        for item in parsed:
+            if isinstance(item, dict) and item.get("session_key"):
+                out[str(item["session_key"])] = item
+        return out
+    raise ValueError(f"unsupported baseline format in {path}")
+
+
+def _baseline_streams_and_sides(b: dict) -> tuple[int, int, dict[str, int], dict[str, dict]]:
+    """Extract (main_max_end_offset, main_chunk_count, subagent_max_offsets, side_files) from baseline B."""
+    main_max = 0
+    main_chunks = 0
+    sub_max: dict[str, int] = {}
+    sides: dict[str, dict] = {}
+
+    if isinstance(b.get("streams"), dict):
+        streams = b["streams"]
+        if isinstance(streams.get("main"), int):
+            main_max = max(main_max, streams["main"])
+            main_chunks = max(main_chunks, 1 if streams["main"] > 0 else 0)
+        if isinstance(streams.get("subagents"), dict):
+            for aid, off in streams["subagents"].items():
+                if isinstance(off, int):
+                    sub_max[str(aid)] = max(sub_max.get(str(aid), 0), off)
+
+    if isinstance(b.get("side_files"), list):
+        for sf in b["side_files"]:
+            if isinstance(sf, dict) and sf.get("name"):
+                sides[str(sf["name"])] = sf
+
+    chunks = b.get("archive_chunks")
+    if isinstance(chunks, list):
+        main_gen = b.get("archive_generation")
+        for c in chunks:
+            if not isinstance(c, dict):
+                continue
+            if "name" in c and c.get("name"):
+                sides[str(c["name"])] = c
+            elif c.get("agent_id"):
+                aid = str(c["agent_id"])
+                end_off = int(c.get("end_offset", 0))
+                sub_max[aid] = max(sub_max.get(aid, 0), end_off)
+            elif "end_offset" in c or "offset" in c:
+                if main_gen is not None and c.get("generation") is not None and c.get("generation") != main_gen:
+                    continue
+                main_chunks += 1
+                main_max = max(main_max, int(c.get("end_offset", 0)))
+
+    return main_max, main_chunks, sub_max, sides
+
+
+def _session_dir_for_jsonl(jsonl_path: str) -> Path:
+    if jsonl_path.endswith(".jsonl"):
+        return Path(jsonl_path[:-6])
+    return Path(jsonl_path).with_suffix("")
+
+
+def _scan_tool_results(session_dir: Path, redactor=None, hmac_key: bytes | None = None) -> dict[str, dict]:
+    """Build expected side-file map E per plan §5.7 step 4(d)."""
+    tr_dir = session_dir / "tool-results"
+    if not tr_dir.exists() or os.path.islink(tr_dir) or not tr_dir.is_dir():
+        return {}
+    expected: dict[str, dict] = {}
+    for entry in sorted(tr_dir.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if not TOOL_RESULT_NAME_RE.fullmatch(name):
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size > TOOL_RESULT_MAX_BYTES:
+            continue
+        raw_bytes = entry.read_bytes()
+        info: dict = {
+            "bytes": len(raw_bytes),
+            "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        }
+        if redactor is not None and hmac_key is not None:
+            try:
+                text = raw_bytes.decode("utf-8")
+                masked, _ = redactor.redact_text(text, hmac_key, redactor.RULESET_VERSION)
+                info["masked_sha256"] = hashlib.sha256(masked.encode("utf-8")).hexdigest()
+            except UnicodeDecodeError:
+                pass
+        expected[name] = info
+    return expected
+
+
+def cmd_check_source(args: argparse.Namespace) -> int:
+    writes_path = Path(args.writes_file).expanduser()
+    if not writes_path.is_file():
+        print(f"ERROR: writes list file not found: {writes_path}", file=sys.stderr)
+        return 1
+    state_path = Path(args.state_file).expanduser()
+    if not state_path.is_file():
+        print(f"ERROR: state.json not found: {state_path}", file=sys.stderr)
+        return 1
+
+    try:
+        session_keys = _parse_writes_list(writes_path)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: failed reading inputs: {exc}", file=sys.stderr)
+        return 1
+    files_map = state.get("files")
+    if not isinstance(files_map, dict):
+        print("ERROR: invalid state.json: files must be an object", file=sys.stderr)
+        return 1
+
+    baseline: dict[str, dict] | None = None
+    if args.baseline:
+        b_path = Path(args.baseline).expanduser()
+        if not b_path.is_file():
+            print(f"ERROR: baseline file not found: {b_path}", file=sys.stderr)
+            return 1
+        try:
+            baseline = _parse_baseline(b_path)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: failed reading baseline {b_path}: {exc}", file=sys.stderr)
+            return 1
+
+    redactor = None
+    hmac_key = None
+    ruleset_version = None
+    if args.share_dir and args.hmac_key_file:
+        try:
+            redactor, _ = _load_session_redact_module(Path(args.share_dir).expanduser())
+            hmac_key = redactor.load_key(str(Path(args.hmac_key_file).expanduser()))
+            ruleset_version = getattr(redactor, "RULESET_VERSION", None)
+        except Exception as exc:
+            if args.require_redactor:
+                print(f"ERROR: redactor/hmac key unavailable: {exc}", file=sys.stderr)
+                return 1
+
+    missing_source: list[str] = []
+    reasons: dict[str, list[str]] = {}
+    resend_candidates: list[str] = []
+    ok_no_action: list[str] = []
+    sha256_mismatches: list[dict] = []
+    expected_side_files: dict[str, dict] = {}
+    checked = 0
+
+    for sk in session_keys:
+        if baseline is not None:
+            b = baseline.get(sk)
+            if b is None:
+                checked += 1
+                missing_source.append(sk)
+                reasons[sk] = ["missing_baseline_record"]
+                continue
+            if args.host and b.get("host") and b.get("host") != args.host:
+                continue
+            checked += 1
+            sk_failures: list[str] = []
+            jsonl_path = b.get("jsonl_path")
+            main_max_off, main_chunk_count, sub_max, b_sides = _baseline_streams_and_sides(b)
+
+            # (a) regular file existence for main transcript
+            main_st = None
+            if not isinstance(jsonl_path, str) or not jsonl_path:
+                sk_failures.append("missing_baseline_jsonl_path")
+            else:
+                try:
+                    st = os.lstat(jsonl_path)
+                    if not stat.S_ISREG(st.st_mode):
+                        sk_failures.append("main_file_not_regular")
+                    else:
+                        main_st = st
+                except OSError:
+                    sk_failures.append("missing_main_file")
+
+            # (b) state.json entry matches session_key, dev, inode
+            main_entry = files_map.get(jsonl_path) if isinstance(jsonl_path, str) else None
+            state_ok = False
+            if not isinstance(main_entry, dict):
+                sk_failures.append("state_entry_missing")
+            elif main_entry.get("session_key") != sk:
+                sk_failures.append("state_session_key_mismatch")
+            elif main_st is not None:
+                if main_entry.get("dev") != main_st.st_dev or main_entry.get("inode") != main_st.st_ino:
+                    sk_failures.append("dev_inode_mismatch")
+                else:
+                    state_ok = True
+
+            # (c) main file size >= baseline max end_offset
+            if main_st is not None and main_st.st_size < main_max_off:
+                sk_failures.append("main_file_smaller_than_baseline")
+
+            # Subagent streams (a), (b), (c)
+            session_dir = _session_dir_for_jsonl(jsonl_path) if isinstance(jsonl_path, str) and jsonl_path else None
+            for aid, sub_off in sorted(sub_max.items()):
+                if session_dir is None:
+                    sk_failures.append(f"missing_subagent_file:{aid}")
+                    continue
+                sub_path = session_dir / "subagents" / f"agent-{aid}.jsonl"
+                try:
+                    sub_st = os.lstat(sub_path)
+                    if not stat.S_ISREG(sub_st.st_mode):
+                        sk_failures.append(f"subagent_not_regular:{aid}")
+                        continue
+                except OSError:
+                    sk_failures.append(f"missing_subagent_file:{aid}")
+                    continue
+                sub_entry = files_map.get(str(sub_path))
+                if isinstance(sub_entry, dict):
+                    if sub_entry.get("session_key") != sk:
+                        sk_failures.append(f"subagent_session_key_mismatch:{aid}")
+                    if sub_entry.get("dev") != sub_st.st_dev or sub_entry.get("inode") != sub_st.st_ino:
+                        sk_failures.append(f"subagent_dev_inode_mismatch:{aid}")
+                if sub_st.st_size < sub_off:
+                    sk_failures.append(f"subagent_smaller_than_baseline:{aid}")
+
+            # (d) expected side files E and baseline side files containment
+            e_map = _scan_tool_results(session_dir, redactor, hmac_key) if session_dir is not None else {}
+            expected_side_files[sk] = {"count": len(e_map), "files": e_map}
+            for side_name in sorted(b_sides):
+                if side_name not in e_map:
+                    sk_failures.append(f"missing_baseline_side_file:{side_name}")
+
+            # (e) state.json blobs vs baseline B
+            missing_in_b_blobs: list[str] = []
+            if isinstance(main_entry, dict) and isinstance(main_entry.get("blobs"), dict):
+                b_redact_ver = b.get("redact_version")
+                for blob_name, recorded_raw_sha in sorted(main_entry["blobs"].items()):
+                    if blob_name in e_map and e_map[blob_name]["raw_sha256"] == recorded_raw_sha:
+                        if blob_name not in b_sides:
+                            missing_in_b_blobs.append(blob_name)
+                        elif (
+                            ruleset_version is not None
+                            and b_redact_ver == ruleset_version
+                            and "masked_sha256" in e_map[blob_name]
+                            and b_sides[blob_name].get("sha256")
+                            and e_map[blob_name]["masked_sha256"] != b_sides[blob_name]["sha256"]
+                        ):
+                            sha256_mismatches.append(
+                                {
+                                    "session_key": sk,
+                                    "name": blob_name,
+                                    "expected_sha256": e_map[blob_name]["masked_sha256"],
+                                    "baseline_sha256": b_sides[blob_name]["sha256"],
+                                }
+                            )
+
+            # Plan §5.7 step 4 cross-check for archived=false / missing main chunks
+            unreadable = bool(b.get("unreadable", False))
+            archived = b.get("archived", True)
+            if (not archived or main_chunk_count == 0) and state_ok and isinstance(main_entry, dict):
+                off = main_entry.get("offset")
+                if not isinstance(off, bool) and isinstance(off, int) and off > 0:
+                    unreadable = True
+
+            if sk_failures:
+                missing_source.append(sk)
+                reasons[sk] = sk_failures
+            elif unreadable or missing_in_b_blobs:
+                resend_candidates.append(sk)
+            else:
+                ok_no_action.append(sk)
+        else:
+            # No baseline: verify state.json has >=1 entry for sk AND every referenced file exists with matching dev/inode
+            checked += 1
+            matching = [
+                (p, v) for p, v in files_map.items() if isinstance(v, dict) and v.get("session_key") == sk
+            ]
+            sk_failures = []
+            if not matching:
+                sk_failures.append("state_entry_missing")
+            for p_str, entry in matching:
+                try:
+                    st = os.lstat(p_str)
+                    if not stat.S_ISREG(st.st_mode):
+                        sk_failures.append(f"not_regular:{p_str}")
+                    elif entry.get("dev") != st.st_dev or entry.get("inode") != st.st_ino:
+                        sk_failures.append(f"dev_inode_mismatch:{p_str}")
+                except OSError:
+                    sk_failures.append(f"missing_file:{p_str}")
+            if sk_failures:
+                missing_source.append(sk)
+                reasons[sk] = sk_failures
+            else:
+                ok_no_action.append(sk)
+
+    out = {
+        "checked": checked,
+        "missing_source": sorted(missing_source),
+        "reasons": reasons,
+        "resend_candidates": sorted(resend_candidates),
+        "ok_no_action": sorted(ok_no_action),
+        "sha256_mismatches": sha256_mismatches,
+        "expected_side_files": expected_side_files,
+    }
     print(json.dumps(out))
     return 1 if missing_source else 0
+
+
+def _search_all_pages(
+    es_url: str,
+    index: str,
+    query: dict,
+    source_fields: list[str],
+    limit: int,
+    es_user: str,
+    es_password: str,
+    verify_certs: bool,
+) -> list[dict]:
+    hits_out: list[dict] = []
+    search_after = None
+    while True:
+        body: dict = {
+            "size": limit,
+            "query": query,
+            "_source": source_fields,
+            "sort": [
+                {"provenance.written_at": {"order": "asc", "missing": "_last"}},
+                {"_doc": {"order": "asc"}},
+            ],
+        }
+        if search_after is not None:
+            body["search_after"] = search_after
+        res = _es_request(es_url, f"/{index}/_search", body, es_user, es_password, verify_certs)
+        hits = res.get("hits", {}).get("hits", [])
+        if not hits:
+            break
+        hits_out.extend(hits)
+        next_after = hits[-1].get("sort")
+        if not next_after or next_after == search_after or len(hits) < limit:
+            break
+        search_after = next_after
+    return hits_out
+
+
+def _format_memory_doc(idx: str, hit: dict, match_source: str) -> dict:
+    src = hit.get("_source", {})
+    return {
+        "index": idx,
+        "_id": hit.get("_id"),
+        "dataset": src.get("dataset"),
+        "memory_type": src.get("memory_type"),
+        "provenance": src.get("provenance"),
+        "superseded_by": src.get("superseded_by"),
+        "superseded_at": src.get("superseded_at"),
+        "derived_from": src.get("derived_from"),
+        "promoted_to": src.get("promoted_to"),
+        "parent_id": src.get("parent_id"),
+        "doc_key": src.get("doc_key"),
+        "match_source": match_source,
+    }
 
 
 def cmd_extract_memory_docs(args: argparse.Namespace) -> int:
@@ -240,68 +727,119 @@ def cmd_extract_memory_docs(args: argparse.Namespace) -> int:
         print(f"ERROR: invalid --since timestamp {args.since!r}: {exc}", file=sys.stderr)
         return 2
 
+    try:
+        _validate_es_url(args.es_url)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     es_password = os.environ.get("ES_PASSWORD", "")
     indices = [x.strip() for x in args.indices.split(",") if x.strip()]
-    results: list[dict] = []
+    if not indices:
+        print("ERROR: --indices must list at least one index", file=sys.stderr)
+        return 1
+
+    source_fields = [
+        "id",
+        "user_id",
+        "dataset",
+        "memory_type",
+        "provenance",
+        "superseded_by",
+        "superseded_at",
+        "derived_from",
+        "promoted_to",
+        "parent_id",
+        "doc_key",
+    ]
+    docs_by_key: dict[tuple[str, str], dict] = {}
+    seen_ids: set[str] = set()
+
+    # Pass 1: plan §4.2 step 2(a) provenance.written_at >= since OR (b) superseded_at >= since
+    pass1_query = {
+        "bool": {
+            "should": [
+                {"range": {"provenance.written_at": {"gte": args.since}}},
+                {"range": {"superseded_at": {"gte": args.since}}},
+            ],
+            "minimum_should_match": 1,
+        }
+    }
     for idx in indices:
-        search_after = None
-        while True:
-            body: dict = {
-                "size": args.limit,
-                "query": {
-                    "bool": {
-                        "should": [
-                            {"range": {"provenance.written_at": {"gte": args.since}}},
-                            {"range": {"superseded_at": {"gte": args.since}}},
-                        ],
-                        "minimum_should_match": 1,
-                    }
-                },
-                "_source": [
-                    "id",
-                    "user_id",
-                    "dataset",
-                    "provenance",
-                    "superseded_at",
-                    "derived_from",
-                    "promoted_to",
-                ],
-                "sort": [{"provenance.written_at": {"order": "asc"}}, {"_id": {"order": "asc"}}],
+        try:
+            hits = _search_all_pages(
+                args.es_url,
+                idx,
+                pass1_query,
+                source_fields,
+                args.limit,
+                args.es_user,
+                es_password,
+                not args.insecure,
+            )
+        except urllib.error.HTTPError as exc:
+            print(f"ERROR: index {idx} returned HTTP {exc.code}", file=sys.stderr)
+            return 1
+        except (ValueError, urllib.error.URLError) as exc:
+            print(f"ERROR: index {idx} query failed: {exc}", file=sys.stderr)
+            return 1
+        for hit in hits:
+            doc_id = str(hit.get("_id", ""))
+            if not doc_id:
+                continue
+            key = (idx, doc_id)
+            if key not in docs_by_key:
+                docs_by_key[key] = _format_memory_doc(idx, hit, "direct")
+            seen_ids.add(doc_id)
+
+    # Pass 2: plan §4.2 step 2(c) transitive derived_from / promoted_to chain lookup
+    frontier = sorted(seen_ids)
+    batch_size = 500
+    while frontier:
+        next_frontier: set[str] = set()
+        for start in range(0, len(frontier), batch_size):
+            batch = frontier[start : start + batch_size]
+            chain_query = {
+                "bool": {
+                    "should": [
+                        {"terms": {"derived_from": batch}},
+                        {"terms": {"promoted_to": batch}},
+                    ],
+                    "minimum_should_match": 1,
+                }
             }
-            if search_after is not None:
-                body["search_after"] = search_after
-            try:
-                res = _es_request(
-                    args.es_url,
-                    f"/{idx}/_search",
-                    body,
-                    args.es_user,
-                    es_password,
-                    not args.insecure,
-                )
-            except urllib.error.HTTPError as exc:
-                print(f"ERROR: index {idx} returned HTTP {exc.code}", file=sys.stderr)
-                return 1
-            hits = res.get("hits", {}).get("hits", [])
-            if not hits:
-                break
-            for hit in hits:
-                src = hit.get("_source", {})
-                results.append(
-                    {
-                        "index": idx,
-                        "_id": hit.get("_id"),
-                        "dataset": src.get("dataset"),
-                        "provenance": src.get("provenance"),
-                        "superseded_at": src.get("superseded_at"),
-                        "derived_from": src.get("derived_from"),
-                        "promoted_to": src.get("promoted_to"),
-                    }
-                )
-            search_after = hits[-1].get("sort")
-            if not search_after or len(hits) < args.limit:
-                break
-    print(json.dumps({"since": args.since, "count": len(results), "docs": results}))
+            for idx in indices:
+                try:
+                    hits = _search_all_pages(
+                        args.es_url,
+                        idx,
+                        chain_query,
+                        source_fields,
+                        args.limit,
+                        args.es_user,
+                        es_password,
+                        not args.insecure,
+                    )
+                except urllib.error.HTTPError as exc:
+                    print(f"ERROR: index {idx} chain query returned HTTP {exc.code}", file=sys.stderr)
+                    return 1
+                except (ValueError, urllib.error.URLError) as exc:
+                    print(f"ERROR: index {idx} chain query failed: {exc}", file=sys.stderr)
+                    return 1
+                for hit in hits:
+                    doc_id = str(hit.get("_id", ""))
+                    if not doc_id:
+                        continue
+                    key = (idx, doc_id)
+                    if key not in docs_by_key:
+                        docs_by_key[key] = _format_memory_doc(idx, hit, "derived_chain")
+                    if doc_id not in seen_ids:
+                        seen_ids.add(doc_id)
+                        next_frontier.add(doc_id)
+        frontier = sorted(next_frontier)
+
+    results = list(docs_by_key.values())
+    print(json.dumps({"since": args.since, "indices": indices, "count": len(results), "docs": results}))
     return 0
 
 
@@ -336,7 +874,7 @@ def validate_state_json(data: object, stat_fn=os.stat) -> tuple[bool, list[str],
             continue
         try:
             st = stat_fn(path_str)
-            same_file = (st.st_dev == dev and st.st_ino == inode)
+            same_file = st.st_dev == dev and st.st_ino == inode
         except OSError:
             same_file = False
         if same_file:
@@ -349,45 +887,95 @@ def validate_state_json(data: object, stat_fn=os.stat) -> tuple[bool, list[str],
     return len(errors) == 0, errors, defaults
 
 
+def _parse_systemd_execstart(raw: str) -> list[list[str]]:
+    """Parse `systemctl show -p ExecStart --value` output into per-entry argv token lists."""
+    entries: list[list[str]] = []
+    for block in re.findall(r"\{([^}]*)\}", raw):
+        m = re.search(r"argv\[\]=([^;]+)", block)
+        if m:
+            tokens = m.group(1).strip().split()
+            if tokens:
+                entries.append(tokens)
+    return entries
+
+
+def _parse_ss_listening_ports(ss_output: str) -> dict[int, list[int]]:
+    """Parse `ss -ltnp` output into {port: [pid, ...]} for LISTEN sockets."""
+    ports: dict[int, list[int]] = {}
+    for line in ss_output.splitlines():
+        parts = line.split()
+        if not parts or parts[0] != "LISTEN" or len(parts) < 4:
+            continue
+        local_addr = parts[3]
+        if ":" not in local_addr:
+            continue
+        port_str = local_addr.rsplit(":", 1)[-1]
+        if not port_str.isdigit():
+            continue
+        port = int(port_str)
+        pids = [int(m) for m in SS_PID_RE.findall(line)]
+        ports.setdefault(port, [])
+        for pid in pids:
+            if pid not in ports[port]:
+                ports[port].append(pid)
+    return ports
+
+
 def cmd_check_hold(args: argparse.Namespace) -> int:
     failures: list[str] = []
     systemctl = os.environ.get("SYSTEMCTL", "systemctl")
+    lslocks_bin = os.environ.get("LSLOCKS", "lslocks")
+    ss_bin = os.environ.get("SS", "ss")
+    proc_root = Path(os.environ.get("PROC_ROOT", "/proc"))
+    venv_python = os.environ.get("VENV_PYTHON", DEFAULT_VENV_PYTHON)
+
+    # 1. Hold PID file + session-recovery-hold MainPID + PPID relationship
     pid_file = Path(args.hold_pid_file)
+    main_pid = None
     if not pid_file.exists():
         failures.append(f"missing hold pid file: {pid_file}")
-        main_pid = None
     else:
         try:
             child_pid = int(pid_file.read_text(encoding="utf-8").strip())
         except ValueError:
             failures.append("hold pid file is not numeric")
             child_pid = None
-        main_pid_out = subprocess.run(
+        mp_res = subprocess.run(
             [systemctl, "show", "-p", "MainPID", "--value", "session-recovery-hold"],
             capture_output=True,
             text=True,
-        ).stdout.strip()
-        main_pid = int(main_pid_out) if main_pid_out.isdigit() and int(main_pid_out) > 0 else None
-        if main_pid is None:
+        )
+        main_pid_out = mp_res.stdout.strip()
+        if mp_res.returncode != 0 or not main_pid_out.isdigit() or int(main_pid_out) <= 0:
             failures.append("session-recovery-hold has no active MainPID")
-        elif child_pid is not None:
-            stat_path = Path(f"/proc/{child_pid}/stat")
-            if not stat_path.exists():
-                failures.append(f"hold child pid {child_pid} not running")
-            else:
-                ppid = int(stat_path.read_text(encoding="utf-8").split(") ")[1].split()[1])
-                if ppid != main_pid:
-                    failures.append(f"hold pid {child_pid} ppid {ppid} != MainPID {main_pid}")
+        else:
+            main_pid = int(main_pid_out)
+            if child_pid is not None:
+                stat_path = proc_root / str(child_pid) / "stat"
+                if not stat_path.exists():
+                    failures.append(f"hold child pid {child_pid} not running")
+                else:
+                    try:
+                        ppid = int(stat_path.read_text(encoding="utf-8").rsplit(") ", 1)[1].split()[1])
+                        if ppid != main_pid:
+                            failures.append(f"hold pid {child_pid} ppid {ppid} != MainPID {main_pid}")
+                    except (IndexError, ValueError, OSError):
+                        failures.append(f"failed reading ppid from {stat_path}")
 
+    # 2. lslocks verifies MainPID holds FLOCK on maint_lock (not blocked / not waiting)
     lslocks = subprocess.run(
-        ["lslocks", "-J", "-o", "PID,TYPE,MODE,BLOCKER,PATH"],
+        [lslocks_bin, "-J", "-o", "PID,TYPE,MODE,BLOCKER,PATH"],
         capture_output=True,
         text=True,
     )
     if lslocks.returncode != 0:
         failures.append("lslocks failed")
     else:
-        locks = json.loads(lslocks.stdout).get("locks", [])
+        try:
+            locks = json.loads(lslocks.stdout).get("locks", [])
+        except json.JSONDecodeError:
+            locks = []
+            failures.append("lslocks returned invalid JSON")
         holders = [
             lk
             for lk in locks
@@ -396,80 +984,394 @@ def cmd_check_hold(args: argparse.Namespace) -> int:
             and not lk.get("blocker")
             and not str(lk.get("mode", "")).endswith("*")
         ]
-        if main_pid is None or not any(int(h.get("pid", -1)) == main_pid for h in holders):
+        if main_pid is None or not any(
+            h.get("pid") is not None and str(h.get("pid")).isdigit() and int(h["pid"]) == main_pid
+            for h in holders
+        ):
             failures.append(f"MainPID {main_pid} does not hold FLOCK on {args.maint_lock}")
 
-    # Verify L1 effective state on proxy, maint unit, and ports
-    proxy_pid = subprocess.run(
+    # 3. Proxy effective runtime environment
+    proxy_pid = None
+    proxy_res = subprocess.run(
         [systemctl, "show", "-p", "MainPID", "--value", "memory-v2-proxy"],
         capture_output=True,
         text=True,
-    ).stdout.strip()
-    if not proxy_pid.isdigit() or int(proxy_pid) <= 0:
+    )
+    proxy_pid_out = proxy_res.stdout.strip()
+    if proxy_res.returncode != 0 or not proxy_pid_out.isdigit() or int(proxy_pid_out) <= 0:
         failures.append("memory-v2-proxy has no active MainPID")
     else:
-        env_path = Path(f"/proc/{proxy_pid}/environ")
+        proxy_pid = int(proxy_pid_out)
+        env_path = proc_root / str(proxy_pid) / "environ"
         if not env_path.exists():
             failures.append(f"missing {env_path}")
         else:
-            env_map = {}
+            env_map: dict[str, str] = {}
             for item in env_path.read_bytes().split(b"\0"):
                 if b"=" in item:
                     k, v = item.split(b"=", 1)
                     env_map[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
             sess_url = env_map.get("UPSTREAM_SESSIONS_URL") or env_map.get("UPSTREAM_URL", "")
             if sess_url != "http://127.0.0.1:8010/memory":
-                failures.append(f"proxy effective sessions upstream is {sess_url!r}, expected http://127.0.0.1:8010/memory")
+                failures.append(
+                    f"proxy effective sessions upstream is {sess_url!r}, expected http://127.0.0.1:8010/memory"
+                )
 
-    maint_exec = subprocess.run(
+    # 4. memory-session-maint.service ExecStart (exact single entry) + not activating
+    maint_res = subprocess.run(
         [systemctl, "show", "-p", "ExecStart", "--value", "memory-session-maint.service"],
         capture_output=True,
         text=True,
-    ).stdout.strip()
-    if "argv[]=/opt/es-memory/venv/bin/python /opt/es-memory/app-v2/sessions_maint.py run" not in maint_exec:
-        failures.append(f"memory-session-maint.service ExecStart is not Python L1: {maint_exec}")
+    )
+    if maint_res.returncode != 0:
+        failures.append("failed querying memory-session-maint.service ExecStart")
+    else:
+        maint_entries = _parse_systemd_execstart(maint_res.stdout.strip())
+        if len(maint_entries) != 1 or maint_entries[0][:3] != EXPECTED_MAINT_ARGV:
+            failures.append(
+                f"memory-session-maint.service ExecStart must have exactly 1 Python entry: {maint_entries!r}"
+            )
 
-    maint_state = subprocess.run(
+    maint_active_res = subprocess.run(
         [systemctl, "is-active", "memory-session-maint.service"],
         capture_output=True,
         text=True,
-    ).stdout.strip()
-    if maint_state == "activating":
-        failures.append("memory-session-maint.service is still activating")
+    )
+    maint_state = maint_active_res.stdout.strip()
+    if maint_state in ("activating", "active"):
+        failures.append(f"memory-session-maint.service is still {maint_state}")
+    elif not maint_state and maint_active_res.returncode not in (0, 3):
+        failures.append("systemctl is-active memory-session-maint.service failed")
+
+    # 5. ss -ltnp: no :18010 listener; :8010 listener is Python venv uvicorn server:app
+    server_pids: list[int] = []
+    ss_res = subprocess.run([ss_bin, "-ltnp"], capture_output=True, text=True)
+    if ss_res.returncode != 0:
+        failures.append("ss -ltnp failed")
+    else:
+        ports = _parse_ss_listening_ports(ss_res.stdout)
+        if 18010 in ports:
+            failures.append(f"port 18010 is still listening (pids={ports[18010]})")
+        if 8010 not in ports or not ports[8010]:
+            failures.append("no listening process found on port 8010")
+        else:
+            server_pids = ports[8010]
+            expected_py = os.path.realpath(venv_python)
+            if not os.path.exists(expected_py):
+                failures.append(f"expected venv python missing: {venv_python}")
+            for spid in server_pids:
+                exe_path = proc_root / str(spid) / "exe"
+                if not exe_path.exists():
+                    failures.append(f"missing {exe_path} for :8010 pid {spid}")
+                else:
+                    actual_exe = os.path.realpath(exe_path)
+                    if actual_exe != expected_py:
+                        failures.append(f":8010 pid {spid} exe {actual_exe!r} != {expected_py!r}")
+                cg_path = proc_root / str(spid) / "cgroup"
+                if not cg_path.exists():
+                    failures.append(f"missing {cg_path} for :8010 pid {spid}")
+                else:
+                    cg_text = cg_path.read_text(encoding="utf-8", errors="replace")
+                    m = CGROUP_SERVICE_RE.search(cg_text)
+                    if not m:
+                        failures.append(f"no systemd service unit found in {cg_path}")
+                    else:
+                        unit = m.group(1)
+                        u_res = subprocess.run(
+                            [systemctl, "show", "-p", "ExecStart", "--value", unit],
+                            capture_output=True,
+                            text=True,
+                        )
+                        if u_res.returncode != 0:
+                            failures.append(f"failed querying ExecStart for :8010 unit {unit}")
+                        else:
+                            u_entries = _parse_systemd_execstart(u_res.stdout.strip())
+                            if len(u_entries) != 1 or u_entries[0][:2] != EXPECTED_UVICORN_ARGV:
+                                failures.append(
+                                    f":8010 unit {unit} ExecStart is not uvicorn server:app: {u_entries!r}"
+                                )
 
     if failures:
         print(json.dumps({"ok": False, "failures": failures}))
         return 1
-    print(json.dumps({"ok": True, "main_pid": main_pid}))
+    print(json.dumps({"ok": True, "main_pid": main_pid, "proxy_pid": proxy_pid, "server_pids": server_pids}))
     return 0
 
 
-def cmd_self_check(args: argparse.Namespace) -> int:
-    if not args.ccs_bin:
-        print(json.dumps({"ok": False, "error": "--ccs-bin is required so flock exclusion is actually tested"}))
-        return 1
-    state_path = Path(args.state_file).expanduser()
-    if not state_path.exists():
-        print(json.dumps({"ok": False, "error": f"state file not found: {state_path}"}))
-        return 1
-    data = json.loads(state_path.read_text(encoding="utf-8"))
-    ok, errors, defaults = validate_state_json(data)
-    if not ok:
-        print(json.dumps({"ok": False, "errors": errors, "defaults": defaults}))
-        return 1
+def _detect_ccs_engine(ccs_bin: Path, deployed_sha: str) -> tuple[str, str]:
+    """Inspect ccs launcher/binary to determine ('rust'|'python', pin)."""
+    m_name = RUST_BIN_NAME_RE.fullmatch(ccs_bin.name)
+    if m_name:
+        return "rust", m_name.group(1)
+    try:
+        head = ccs_bin.read_bytes()[:4096]
+    except OSError:
+        return "python", deployed_sha
+    if b"\x00" not in head:
+        text = head.decode("utf-8", "replace")
+        m_rust = RUST_PIN_RE.search(text)
+        if m_rust:
+            return "rust", m_rust.group(1)
+    return "python", deployed_sha
 
-    lock_path = Path(args.ccs_lock).expanduser()
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+") as lk:
-        fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+def _file_snapshot(path: Path) -> tuple[int, int, str]:
+    st = os.stat(path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return st.st_mtime_ns, st.st_size, digest
+
+
+def cmd_self_check(args: argparse.Namespace) -> int:
+    failures: list[str] = []
+    checks: dict[str, bool] = {
+        "state_schema": False,
+        "redactor_and_key": False,
+        "engine_and_pin": False,
+        "flock_exclusion": False,
+    }
+
+    # 1. state.json schema validation (5 plan §5.7 rules + non-empty unless --allow-empty-state)
+    state_path = Path(args.state_file).expanduser()
+    defaults: dict[str, int] = {}
+    entries_checked = 0
+    if not state_path.is_file():
+        failures.append(f"state file not found: {state_path}")
+    else:
         try:
-            p = subprocess.run([args.ccs_bin, "ingest"], capture_output=True, text=True, timeout=15)
-            if p.returncode != 0:
-                print(json.dumps({"ok": False, "error": f"ccs ingest failed under lock: {p.returncode}"}))
-                return 1
-        finally:
-            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
-    print(json.dumps({"ok": True, "defaults": defaults}))
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            failures.append(f"failed parsing state.json: {exc}")
+            data = None
+        if data is not None:
+            ok, errors, defaults = validate_state_json(data)
+            if not ok:
+                failures.extend(errors)
+            else:
+                entries_checked = len(data["files"])
+                if entries_checked == 0 and not args.allow_empty_state:
+                    failures.append(
+                        "state.json has 0 entries (nothing tested; pass --allow-empty-state to override)"
+                    )
+                else:
+                    checks["state_schema"] = True
+
+    # 2. Deployed redactor + HMAC key positive control (never prints key bytes)
+    share_dir = Path(args.share_dir).expanduser()
+    hmac_key_path = Path(args.hmac_key_file).expanduser()
+    redactor = None
+    ruleset_version = None
+    try:
+        redactor, _ = _load_session_redact_module(share_dir)
+        ruleset_version = getattr(redactor, "RULESET_VERSION", None)
+        key = redactor.load_key(str(hmac_key_path))
+        masked, counts = redactor.redact_text(CONFORMANCE_SAMPLE, key, ruleset_version)
+        if "ghp_0123456789abcdef0123456789abcdef0123" in masked or counts.get("github-token") != 1:
+            failures.append("redactor positive control failed to mask synthetic token")
+        else:
+            checks["redactor_and_key"] = True
+    except Exception as exc:
+        failures.append(f"redactor/hmac key check failed: {exc}")
+
+    # 3. Launcher engine, DEPLOYED_SHA pin parity, and Rust _conformance redact parity
+    ccs_bin_raw = (args.ccs_bin or "").strip()
+    ccs_bin = Path(ccs_bin_raw).expanduser() if ccs_bin_raw else None
+    engine = None
+    pin = None
+    deployed_sha_path = share_dir / "DEPLOYED_SHA"
+    deployed_sha = ""
+    if not deployed_sha_path.is_file():
+        failures.append(f"missing DEPLOYED_SHA: {deployed_sha_path}")
+    else:
+        deployed_sha = deployed_sha_path.read_text(encoding="utf-8").strip()
+        if not deployed_sha:
+            failures.append(f"empty DEPLOYED_SHA: {deployed_sha_path}")
+
+    if args.expected_pin and deployed_sha and deployed_sha != args.expected_pin:
+        failures.append(f"DEPLOYED_SHA {deployed_sha} != expected pin {args.expected_pin}")
+
+    if ccs_bin is None or not ccs_bin.is_file() or not os.access(ccs_bin, os.X_OK):
+        failures.append(f"ccs binary not found or not executable: {ccs_bin_raw!r}")
+    elif deployed_sha:
+        engine, pin = _detect_ccs_engine(ccs_bin, deployed_sha)
+        engine_ok = True
+        if args.expected_pin and deployed_sha != args.expected_pin:
+            engine_ok = False
+        if engine == "rust":
+            if pin != deployed_sha:
+                failures.append(f"rust ccs pin {pin} != DEPLOYED_SHA {deployed_sha}")
+                engine_ok = False
+            elif redactor is not None:
+                py_out, py_counts = redactor.redact_text(
+                    CONFORMANCE_SAMPLE, CONFORMANCE_TEST_KEY, ruleset_version
+                )
+                req_line = json.dumps({"mode": "text", "input": CONFORMANCE_SAMPLE}) + "\n"
+                try:
+                    proc = subprocess.run(
+                        [str(ccs_bin), "_conformance", "redact", "--requests"],
+                        input=req_line,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    failures.append(f"rust _conformance redact failed to run: {exc}")
+                    engine_ok = False
+                else:
+                    if proc.returncode != 0:
+                        failures.append(f"rust _conformance redact exited {proc.returncode}")
+                        engine_ok = False
+                    else:
+                        try:
+                            resp = json.loads(proc.stdout.strip().splitlines()[0])
+                            if resp.get("out") != py_out or resp.get("counts") != py_counts:
+                                failures.append("rust _conformance redact output diverged from python redactor")
+                                engine_ok = False
+                        except (IndexError, ValueError) as exc:
+                            failures.append(f"invalid rust _conformance redact output: {exc}")
+                            engine_ok = False
+        if engine_ok:
+            checks["engine_and_pin"] = True
+
+    # 4. flock exclusion: ccs ingest must exit 0 and leave state.json untouched while lock is held
+    if ccs_bin is not None and ccs_bin.is_file() and os.access(ccs_bin, os.X_OK) and state_path.is_file():
+        lock_path = Path(args.ccs_lock).expanduser()
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        before_snap = _file_snapshot(state_path)
+        try:
+            with lock_path.open("a+") as lk:
+                try:
+                    fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    failures.append(f"ccs lock {lock_path} is already held by another process")
+                else:
+                    try:
+                        p = subprocess.run([str(ccs_bin), "ingest"], capture_output=True, text=True, timeout=15)
+                        if p.returncode != 0:
+                            failures.append(f"ccs ingest failed under lock: exit {p.returncode}")
+                        else:
+                            after_snap = _file_snapshot(state_path)
+                            if after_snap != before_snap:
+                                failures.append("ccs ingest modified state.json while flock was held")
+                            else:
+                                checks["flock_exclusion"] = True
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        failures.append(f"ccs ingest execution failed: {exc}")
+                    finally:
+                        fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+        except OSError as exc:
+            failures.append(f"failed opening ccs lock {lock_path}: {exc}")
+
+    all_ok = (not failures) and bool(checks) and all(checks.values())
+    out = {
+        "ok": all_ok,
+        "engine": engine,
+        "pin": pin,
+        "ruleset_version": ruleset_version,
+        "entries_checked": entries_checked,
+        "defaults": defaults,
+        "checks": checks,
+    }
+    if failures:
+        out["failures"] = failures
+    print(json.dumps(out))
+    return 0 if all_ok else 1
+
+
+def _read_env_key_from_file(path: Path, key: str) -> str | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() == key:
+            val = v.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            return val
+    return None
+
+
+def cmd_check_canary_env(args: argparse.Namespace) -> int:
+    """Verify effective runtime environment isolates canary indices, archive prefix, and journal."""
+    failures: list[str] = []
+    prefix = args.canary_prefix
+    canary_host = args.canary_host
+
+    for var in CANARY_INDEX_VARS:
+        val = os.environ.get(var, "").strip()
+        if not val or not val.startswith(prefix):
+            failures.append(f"{var} must start with {prefix!r} (got {val!r})")
+
+    secret = os.environ.get("PROXY_SHARED_SECRET", "").strip()
+    if not secret:
+        failures.append("PROXY_SHARED_SECRET must be set to a canary-only secret")
+    elif args.prod_secret_file:
+        prod_secret = _read_env_key_from_file(Path(args.prod_secret_file), "PROXY_SHARED_SECRET")
+        if prod_secret and prod_secret == secret:
+            failures.append("PROXY_SHARED_SECRET must not match production proxy-secret.env")
+
+    backend = os.environ.get("SESSION_ARCHIVE_BACKEND", "").strip()
+    policy_raw = os.environ.get("SESSION_SCOPE_POLICY", "").strip()
+    rules = None
+    if policy_raw:
+        try:
+            policy = json.loads(policy_raw)
+        except ValueError:
+            failures.append("SESSION_SCOPE_POLICY is not valid JSON")
+        else:
+            if not isinstance(policy, dict) or not isinstance(policy.get("rules"), list):
+                failures.append("SESSION_SCOPE_POLICY must be {'rules': [...]}")
+            else:
+                rules = policy["rules"]
+                for i, rule in enumerate(rules):
+                    if not isinstance(rule, dict):
+                        failures.append(f"SESSION_SCOPE_POLICY rule {i} is not an object")
+                        continue
+                    host = rule.get("host")
+                    scopes = rule.get("scopes") or []
+                    if host is not None and host != canary_host:
+                        failures.append(
+                            f"SESSION_SCOPE_POLICY rule {i} targets non-canary host {host!r} "
+                            f"(would write outside sessions/{canary_host}/)"
+                        )
+                    if "sessions:ingest" in scopes and host != canary_host:
+                        failures.append(
+                            f"SESSION_SCOPE_POLICY rule {i} grants sessions:ingest without host={canary_host!r}"
+                        )
+
+    if backend and backend != "none":
+        if not rules:
+            failures.append(
+                f"SESSION_ARCHIVE_BACKEND={backend!r} requires a canary-only SESSION_SCOPE_POLICY "
+                f"(or override SESSION_ARCHIVE_BACKEND=none in canary.env)"
+            )
+
+    if args.require_canary_journal:
+        journal_val = os.environ.get("SESSION_WRITE_JOURNAL", "").strip()
+        expected_dir = os.path.normpath(args.canary_journal_dir) + os.sep
+        norm_j = os.path.normpath(journal_val) if journal_val else ""
+        if not norm_j or not norm_j.startswith(expected_dir):
+            failures.append(
+                f"SESSION_WRITE_JOURNAL must live under {expected_dir!r} (got {journal_val!r})"
+            )
+
+    if failures:
+        print(json.dumps({"ok": False, "failures": failures}))
+        return 1
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "archive_backend": backend or "unset",
+                "canary_prefix": prefix,
+                "canary_host": canary_host,
+            }
+        )
+    )
     return 0
 
 
@@ -498,9 +1400,19 @@ def build_parser() -> argparse.ArgumentParser:
     lw.add_argument("--es-user", default=os.environ.get("ES_USER", "elastic"))
     lw.add_argument("--session-index", default=os.environ.get("SESSION_INDEX", DEFAULT_SESSION_INDEX))
     lw.add_argument("--seq-cut", type=int, default=None)
-    lw.add_argument("--check-source", action="store_true")
-    lw.add_argument("--state-file", default="~/.claude/session-search/state.json")
+    lw.add_argument("--t-cut-file", default=DEFAULT_T_CUT)
+    lw.add_argument("--journal-only", action="store_true")
+    lw.add_argument("--limit", type=int, default=500)
     lw.add_argument("--insecure", action="store_true")
+
+    cs = sub.add_parser("check-source")
+    cs.add_argument("writes_file")
+    cs.add_argument("--baseline", default="")
+    cs.add_argument("--state-file", default="~/.claude/session-search/state.json")
+    cs.add_argument("--host", default="")
+    cs.add_argument("--share-dir", default="~/.local/share/session-search")
+    cs.add_argument("--hmac-key-file", default="~/.config/session-search/hmac.key")
+    cs.add_argument("--require-redactor", action="store_true")
 
     em = sub.add_parser("extract-memory-docs")
     em.add_argument("--since", required=True)
@@ -517,7 +1429,19 @@ def build_parser() -> argparse.ArgumentParser:
     sc = sub.add_parser("self-check")
     sc.add_argument("--state-file", default="~/.claude/session-search/state.json")
     sc.add_argument("--ccs-lock", default="~/.claude/session-search/lock")
-    sc.add_argument("--ccs-bin", default="")
+    sc.add_argument("--ccs-bin", default="~/.local/bin/ccs")
+    sc.add_argument("--share-dir", default="~/.local/share/session-search")
+    sc.add_argument("--hmac-key-file", default="~/.config/session-search/hmac.key")
+    sc.add_argument("--expected-pin", default="")
+    sc.add_argument("--allow-empty-state", action="store_true")
+
+    cc = sub.add_parser("check-canary-env")
+    cc.add_argument("--require-canary-journal", action="store_true")
+    cc.add_argument("--prod-secret-file", default=DEFAULT_PROD_SECRET_FILE)
+    cc.add_argument("--canary-prefix", default="rust-canary-")
+    cc.add_argument("--canary-host", default="canary")
+    cc.add_argument("--canary-journal-dir", default=DEFAULT_CANARY_JOURNAL_DIR)
+
     return p
 
 
@@ -533,12 +1457,16 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_mark_mcp_cut(args)
     if args.cmd == "list-writes":
         return cmd_list_writes(args)
+    if args.cmd == "check-source":
+        return cmd_check_source(args)
     if args.cmd == "extract-memory-docs":
         return cmd_extract_memory_docs(args)
     if args.cmd == "check-hold":
         return cmd_check_hold(args)
     if args.cmd == "self-check":
         return cmd_self_check(args)
+    if args.cmd == "check-canary-env":
+        return cmd_check_canary_env(args)
     parser.print_help()
     return 2
 
