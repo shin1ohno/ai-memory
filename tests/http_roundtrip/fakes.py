@@ -34,6 +34,7 @@ class Recorded:
         self.headers = headers  # list of (name, value) as received
         self.body = body
         self.at = time.monotonic()
+        self.wall_ts = time.time()
 
     def header(self, name):
         for k, v in self.headers:
@@ -209,7 +210,7 @@ class FakeES(Fake):
         return [name] if name in self.indices else []
 
     # -- query evaluation ------------------------------------------------- #
-    def _match(self, q, src, _id):
+    def _match(self, q, src, _id, seq_no=None):
         """(matches, score)."""
         if not isinstance(q, dict) or len(q) != 1:
             raise QueryShapeError(f"query clause {q!r}")
@@ -221,18 +222,18 @@ class FakeES(Fake):
             for key in ("must", "filter"):
                 clauses = arg.get(key, [])
                 for c in clauses if isinstance(clauses, list) else [clauses]:
-                    ok, s = self._match(c, src, _id)
+                    ok, s = self._match(c, src, _id, seq_no)
                     if not ok:
                         return False, 0.0
                     if key == "must":
                         score += s
             nots = arg.get("must_not", [])
             for c in nots if isinstance(nots, list) else [nots]:
-                if self._match(c, src, _id)[0]:
+                if self._match(c, src, _id, seq_no)[0]:
                     return False, 0.0
             shoulds = arg.get("should", [])
             if shoulds:
-                hit = [self._match(c, src, _id) for c in shoulds]
+                hit = [self._match(c, src, _id, seq_no) for c in shoulds]
                 if not any(ok for ok, _ in hit) and not arg.get("must") and not arg.get("filter"):
                     return False, 0.0
                 msm = arg.get("minimum_should_match")
@@ -289,7 +290,7 @@ class FakeES(Fake):
             return _id in arg["values"], 1.0
         if kind == "range":
             (field, cond), = arg.items()
-            v = _get_path(src, field)
+            v = seq_no if field == "_seq_no" else _get_path(src, field)
             if v is None:
                 return False, 0.0
             for op, bound in cond.items():
@@ -305,35 +306,39 @@ class FakeES(Fake):
         order = 0
         for name in names:
             for _id, src in self.indices[name]["docs"].items():
-                rows.append((name, _id, src, order))
+                seq = self.indices[name]["seq"].get(_id, (0, 1))[0]
+                rows.append((name, _id, src, order, seq))
                 order += 1
         size = body.get("size", 10)
         if "knn" in body:
             knn = body["knn"]
             qv = knn["query_vector"]
             out = []
-            for name, _id, src, o in rows:
+            for name, _id, src, o, seq in rows:
                 flt = knn.get("filter") or []
-                if all(self._match(c, src, _id)[0] for c in (flt if isinstance(flt, list) else [flt])):
+                if all(self._match(c, src, _id, seq)[0] for c in (flt if isinstance(flt, list) else [flt])):
                     vec = src.get(knn["field"])
                     if vec:
-                        out.append((name, _id, src, o, _cosine(qv, vec)))
+                        out.append((name, _id, src, o, _cosine(qv, vec), seq))
             out.sort(key=lambda r: (-r[4], r[3]))
             out = out[:knn.get("k", size)]
         else:
             q = body.get("query", {"match_all": {}})
             out = []
-            for name, _id, src, o in rows:
-                ok, score = self._match(q, src, _id)
+            for name, _id, src, o, seq in rows:
+                ok, score = self._match(q, src, _id, seq)
                 if ok:
-                    out.append((name, _id, src, o, score))
+                    out.append((name, _id, src, o, score, seq))
             sort = body.get("sort")
             if sort:
                 for spec in reversed(sort):
                     (field, how), = spec.items() if isinstance(spec, dict) else ((spec, "asc"),)
                     direction = how.get("order", "asc") if isinstance(how, dict) else how
-                    out.sort(key=lambda r: (_get_path(r[2], field) is None, _get_path(r[2], field) or 0),
-                             reverse=(direction == "desc"))
+                    if field == "_seq_no":
+                        out.sort(key=lambda r: r[5], reverse=(direction == "desc"))
+                    else:
+                        out.sort(key=lambda r: (_get_path(r[2], field) is None, _get_path(r[2], field) or 0),
+                                 reverse=(direction == "desc"))
             else:
                 out.sort(key=lambda r: (-r[4], r[3]))
         unknown = set(body) - {"size", "_source", "query", "knn", "sort", "seq_no_primary_term", "from",
@@ -352,7 +357,7 @@ class FakeES(Fake):
         hits = []
         hl = body.get("highlight")
         tokens = _tokens(_query_text(body.get("query"))) if hl else []
-        for name, _id, src, _o, score in out[:size]:
+        for name, _id, src, _o, score, _seq in out[:size]:
             hit = {"_index": name, "_id": _id, "_score": score,
                    "_source": _project(src, body.get("_source"))}
             if body.get("seq_no_primary_term"):
@@ -407,7 +412,8 @@ class FakeES(Fake):
         """Stop the next request matching pred(rec) until release() (C-SES-9's
         competing writer). arrived is set while it is held."""
         with self.lock:
-            self._hold = {"pred": pred, "arrived": threading.Event(), "go": threading.Event()}
+            self._hold = {"pred": pred, "arrived": threading.Event(), "go": threading.Event(),
+                          "held": None}
             return self._hold
 
     def release(self):
@@ -421,6 +427,7 @@ class FakeES(Fake):
             gate = getattr(self, "_hold", None)
             hit = gate is not None and not gate["arrived"].is_set() and gate["pred"](rec)
             if hit:
+                gate["held"] = rec
                 gate["arrived"].set()
         if hit:
             gate["go"].wait(30)
@@ -429,6 +436,11 @@ class FakeES(Fake):
             time.sleep(delay[1])
         if self.mode.get("down"):
             h.reply(503, {"error": "fake es down"})
+            return
+        fail_rule = self.mode.get("fail_rule")
+        if fail_rule and fail_rule[0](rec):
+            st = int(fail_rule[1])
+            h.reply(st, {"error": {"type": "fake_es_injected", "status": st}})
             return
         try:
             with self.lock:
@@ -810,3 +822,56 @@ class FakeUpstream(Fake):
                       "headers": [[k, v] for k, v in rec.headers],
                       "body_len": len(rec.body),
                       "body_sha256": hashlib.sha256(rec.body).hexdigest()})
+
+
+# --------------------------------------------------------------------------- #
+# Claude Messages API (PR #42 rerank / enrich)
+# --------------------------------------------------------------------------- #
+class FakeClaude(Fake):
+    """Fake Anthropic /v1/messages endpoint for CLAUDE_RERANK and CLAUDE_ENRICH."""
+
+    name = "claude"
+
+    def __init__(self):
+        super().__init__()
+        self.mode: dict = {}
+
+    def handle(self, h, rec):
+        if rec.method != "POST" or rec.path != "/v1/messages":
+            h.reply(404, {"error": "not_found"})
+            return
+        if "status" in self.mode:
+            h.reply(int(self.mode["status"]), {"error": {"type": "api_error", "message": "fake error"}})
+            return
+        if self.mode.get("malformed"):
+            h.reply(200, {"id": "msg_bad", "content": [{"type": "text", "text": "not-json"}]})
+            return
+        body = rec.json() or {}
+        messages = body.get("messages") or []
+        user_text = ""
+        if messages and isinstance(messages[0], dict):
+            user_text = str(messages[0].get("content") or "")
+        try:
+            payload = json.loads(user_text)
+        except ValueError:
+            payload = {}
+
+        if "candidates" in payload:
+            cands = payload.get("candidates") or []
+            order = self.mode.get("order")
+            if order is None:
+                order = list(reversed([c["index"] for c in cands if isinstance(c, dict) and "index" in c]))
+            answer = {"order": order}
+        else:
+            answer = self.mode.get("enrichment") or {
+                "tags": ["roundtrip", "enriched"],
+                "summary": "Roundtrip summary of the document.",
+                "context_header": "Context: roundtrip memory enrichment.",
+            }
+        h.reply(200, {
+            "id": f"msg_{len(self.requests)}",
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": json.dumps(answer)}],
+        })

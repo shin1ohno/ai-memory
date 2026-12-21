@@ -22,7 +22,9 @@ Usage:
   run.py --list                list the cases and exit
 
 Standard library only. Output: one `PASS|FAIL <id> <case>` line per case and a
-final `---- pass=N fail=F` line; the exit status is 1 when anything failed.
+final `---- pass=N fail=F` line; the exit status is 1 when anything failed
+(a case that ran no checks fails) and 2 when no case was selected or the
+arguments are unusable.
 """
 
 from __future__ import annotations
@@ -49,10 +51,19 @@ from common import (ALLOWED_CLIENT_IDS, CLIENT_POLICY, ISSUER, MIRROR_SECRET, OP
 
 
 class Runner:
-    def __init__(self, profile: dict, log_dir: str, proxy_url: str = "", skip_fakes: bool = False):
+    def __init__(self, profile: dict, log_dir: str, proxy_url: str = "", skip_fakes: bool = False,
+                 server_url: str = "", maint_bin: str = "", a_url: str = "", b_url: str = "",
+                 compare_url: str = "", since: str = "", es_url: str = ""):
         self.profile = profile
         self.log_dir = log_dir
         self.proxy_url = proxy_url.rstrip("/")
+        self.server_url = server_url.rstrip("/")
+        self.maint_bin = maint_bin
+        self.a_url = a_url.rstrip("/")
+        self.b_url = b_url.rstrip("/")
+        self.compare_url = compare_url.rstrip("/")
+        self.since = since
+        self.es_url = es_url.rstrip("/")
         self.skip_fakes = skip_fakes
         if skip_fakes:
             self.keys = []
@@ -74,6 +85,14 @@ class Runner:
         self.procs: dict[str, lib.Proc] = {}
         self.urls: dict[str, str] = {}
         self._archive = None
+        self._claude = None
+
+    @property
+    def claude(self):
+        if self._claude is None:
+            from fakes import FakeClaude
+            self._claude = FakeClaude()
+        return self._claude
 
     @property
     def archive(self):
@@ -152,7 +171,14 @@ class Runner:
         return self.urls[key]
 
     def mcp(self, key="mcp", **over):
+        if self.server_url and key == "mcp" and not over:
+            return self.server_url
         return self._start(key, "mcp", self.mcp_env(**over))
+
+    def maint_spec(self):
+        if self.maint_bin:
+            return {"argv": [self.maint_bin], "cwd": lib.REPO}
+        return self.profile["maint"]
 
     def mcp_proc(self, key, env, wait=True):
         """Start without caching readiness (startup-behaviour cases)."""
@@ -177,7 +203,7 @@ class Runner:
     def close(self):
         for key in list(self.procs):
             self.stop(key)
-        for f in (self.es, self.voyage, self.jwks, self.upstream, self.hydra):
+        for f in (self.es, self.voyage, self.jwks, self.upstream, self.hydra, self._claude):
             if f is not None:
                 f.close()
         if self._archive is not None:
@@ -190,11 +216,24 @@ SUITE_MAP = {
     "mcp": ("C-MCP",),
     "es": ("C-ES",),
     "ses": ("C-SES",),
+    "sessions": ("C-SES",),
     "hook": ("C-HOOK",),
     "ops": ("C-OPS",),
     "maint": ("C-MAINT",),
     "emb": ("C-EMB",),
+    "embedding": ("C-EMB",),
     "live-token": ("LIVE-TOKEN",),
+    "claude-enrich": ("CLAUDE-ENRICH",),
+    "write-journal": ("WRITE-JOURNAL",),
+    "write-journal-fault": ("WRITE-JOURNAL-FAULT",),
+    "recovery-race": ("RECOVERY-RACE",),
+    "recovery-blob-retry": ("RECOVERY-BLOB-RETRY",),
+    "read-shadow": ("READ-SHADOW",),
+    "write-canary": ("WRITE-CANARY",),
+    "recovery-canary": ("RECOVERY-CANARY",),
+    "maint-record": ("MAINT-RECORD",),
+    "archive-bidirectional": ("ARCHIVE-BIDIRECTIONAL",),
+    "purge": ("C-SES-9", "PURGE"),
 }
 
 
@@ -210,6 +249,10 @@ def load_cases():
     import cases_ses  # noqa: F401
     import cases_archive  # noqa: F401  (after cases_ses, which it imports)
     import cases_ccs  # noqa: F401
+    import cases_w4_claude  # noqa: F401
+    import cases_w4_maint38  # noqa: F401
+    import cases_w4_journal  # noqa: F401
+    import cases_w5_cutover  # noqa: F401
     return lib.CASES
 
 
@@ -220,8 +263,9 @@ def filter_cases(cases, *, only: str = "", suite: str = ""):
         if unknown:
             raise ValueError(f"unknown suite(s): {', '.join(unknown)} (valid: {', '.join(sorted(SUITE_MAP))})")
         prefixes = [p for s in suites for p in SUITE_MAP[s]]
-        cases = [c for c in cases if c.get("suite") in suites
-                 or any(c["id"] == p or c["id"].startswith(p + "-") for p in prefixes)]
+        cases = [c for c in cases
+                 if (c.get("suite") in suites if c.get("suite") is not None
+                     else any(c["id"] == p or c["id"].startswith(p + "-") for p in prefixes))]
     elif not only:
         cases = [c for c in cases if c.get("default", True)]
     if only:
@@ -231,10 +275,32 @@ def filter_cases(cases, *, only: str = "", suite: str = ""):
     return cases
 
 
+def validate_suite_args(cases, *, es_url: str = "", since: str = "") -> None:
+    """Usage errors that must stop the run before any fake or server starts."""
+    if any(c.get("suite") == "maint-record" for c in cases):
+        # The session-maint record is read from Elasticsearch only: neither
+        # implementation's /status fills last_retention_run, so there is no HTTP path.
+        if not es_url:
+            raise ValueError("--suite maint-record requires --es-url (a fake or real Elasticsearch)")
+        if not since:
+            raise ValueError("--suite maint-record requires --since <ISO-8601 timestamp with timezone>")
+        try:
+            lib.parse_aware_iso(since)
+        except ValueError as exc:
+            raise ValueError(f"--since must be ISO-8601 with a timezone: {exc}") from None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--profile", default=os.path.join(HERE, "profiles", "python.json"))
     ap.add_argument("--proxy-url", default="", help="Target an already-running proxy URL instead of launching one")
+    ap.add_argument("--server-url", default="", help="Target an already-running mcp/sessions server URL")
+    ap.add_argument("--maint-bin", default="", help="Override the session-maint executable path")
+    ap.add_argument("--a-url", default="", help="Implementation A URL (bidirectional/canary/recovery suites)")
+    ap.add_argument("--b-url", default="", help="Implementation B URL (bidirectional/canary/recovery suites)")
+    ap.add_argument("--compare-url", default="", help="Reference URL for --suite read-shadow")
+    ap.add_argument("--es-url", default="", help="Target Elasticsearch URL (for maint-record / recovery-canary)")
+    ap.add_argument("--since", default="", help="ISO timestamp lower bound for --suite maint-record")
     ap.add_argument("--suite", default="", help="Comma-separated suite names (e.g. http,jwt or live-token)")
     ap.add_argument("--only", default="")
     ap.add_argument("--capture", action="store_true")
@@ -247,24 +313,41 @@ def main(argv=None):
         cases = filter_cases(cases, only=args.only, suite=args.suite)
     except ValueError as exc:
         ap.error(str(exc))
+    if not cases:
+        # An unknown --only id or an empty suite must not read as a green run.
+        print(f"http_roundtrip: no cases selected (--only={args.only!r} --suite={args.suite!r})",
+              file=sys.stderr)
+        return 2
+    try:
+        validate_suite_args(cases, es_url=args.es_url, since=args.since)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.list:
         for c in cases:
             print(f"{c['id']:<11} {c['name']:<44} {c['title']}")
         return 0
 
-    skip_fakes = bool(args.proxy_url) and all(c.get("suite") == "live-token" for c in cases)
-    if args.proxy_url and skip_fakes:
-        profile = {"name": "external-proxy"}
+    external_only_suites = {"live-token", "read-shadow", "write-canary", "recovery-canary",
+                            "maint-record", "archive-bidirectional", "purge"}
+    has_external_url = bool(args.proxy_url or args.a_url or args.server_url or args.es_url)
+    skip_fakes = has_external_url and bool(cases) and all(c.get("suite") in external_only_suites for c in cases)
+    if skip_fakes:
+        profile = {"name": "external"}
     else:
         with open(args.profile, encoding="utf-8") as fh:
             profile = json.load(fh)
     log_dir = tempfile.mkdtemp(prefix="http-roundtrip-")
     rev = subprocess.run(["git", "-C", lib.REPO, "rev-parse", "--short", "HEAD"],
                          capture_output=True, text=True).stdout.strip() or "unknown"
-    profile_label = "external" if (args.proxy_url and skip_fakes) else os.path.basename(args.profile)
+    profile_label = "external" if skip_fakes else os.path.basename(args.profile)
     print(f"http_roundtrip: profile={profile_label} impl={profile.get('name')} "
           f"repo={rev} capture={args.capture} cases={len(cases)} logs={log_dir}")
-    runner = Runner(profile, log_dir, proxy_url=args.proxy_url, skip_fakes=skip_fakes)
+    runner = Runner(
+        profile, log_dir, proxy_url=args.proxy_url, skip_fakes=skip_fakes,
+        server_url=args.server_url, maint_bin=args.maint_bin,
+        a_url=args.a_url, b_url=args.b_url, compare_url=args.compare_url, since=args.since,
+        es_url=args.es_url,
+    )
     passed = failed = 0
     per_id: dict[str, list[int]] = {}
     try:
@@ -273,6 +356,8 @@ def main(argv=None):
             t0 = time.monotonic()
             try:
                 c["fn"](ctx)
+                if ctx.checks == 0:
+                    raise lib.CaseFailure("case ran no checks (checks=0)")
                 status = "PASS"
                 passed += 1
                 detail = f"checks={ctx.checks}"

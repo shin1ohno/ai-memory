@@ -4,6 +4,7 @@ registry and the process launcher. Standard library only."""
 
 from __future__ import annotations
 
+import datetime
 import http.client
 import json
 import os
@@ -270,6 +271,15 @@ def case(contract_id, title, env, *, default=True, suite=None):
                       "name": fn.__name__, "default": default, "suite": suite})
         return fn
     return deco
+
+
+def parse_aware_iso(ts: str) -> datetime.datetime:
+    """Parse an ISO-8601 timestamp that carries a timezone ("Z" or an offset).
+    Raises ValueError for a malformed or naive timestamp."""
+    dt = datetime.datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"timestamp {ts!r} has no timezone")
+    return dt
 
 
 class CaseFailure(AssertionError):
