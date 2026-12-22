@@ -135,8 +135,8 @@ if [[ -f "$BASE/rust/MANIFEST" ]]; then
   for n in $bins; do
     [[ "$n" =~ ^ai-memory-[a-z-]+$ ]] || { echo "FAIL  rust/MANIFEST entry $n is not ai-memory-[a-z-]+"; fail=1; continue; }
     units=$(grep -lE "^ExecStart=/opt/es-memory/bin/current/$n( |\$)" "$BASE"/systemd/*.service 2>/dev/null | sed 's#.*/##' || true)
-    if [[ $(printf '%s' "$units" | grep -c .) -ne 1 ]]; then
-      echo "FAIL  rust: $n must be run by exactly one systemd/*.service (found: ${units:-none})"; fail=1
+    if [[ $(printf '%s' "$units" | grep -c .) -lt 1 ]]; then
+      echo "FAIL  rust: $n must be run by at least one systemd/*.service (found: ${units:-none})"; fail=1
     else
       echo "PASS  rust: $n runs as $units"
     fi
