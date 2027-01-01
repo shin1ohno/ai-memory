@@ -1,4 +1,4 @@
-//! Session secret redaction, ruleset `r1` (`session_redact.py`).
+//! Session secret redaction, rulesets `r1` and `r2` (`session_redact.py`).
 //!
 //! Owner: `S-B1` (implements [`crate::seam::Redactor`]).
 
@@ -16,7 +16,8 @@ use crate::seam::{
     RedactError, Redactor,
 };
 
-pub const RULESET_VERSION: &str = "r1";
+/// What a client declares and older sessions are re-masked to.
+pub const RULESET_VERSION: &str = "r2";
 pub const MAX_KEY_NAME_CHARS: usize = 128;
 pub const OVERSIZE: &str = "[REDACTED:oversize]";
 const CFG_MIN_LEN: usize = 8;
@@ -26,50 +27,77 @@ const DETECT_KEY: &[u8] = b"detect-only";
 static PLACEHOLDER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[REDACTED:[a-z0-9-]+(?::[0-9a-f]{8})?\]").unwrap());
 
-static TAGGED_RULES: LazyLock<Vec<(&'static str, Regex, bool)>> = LazyLock::new(|| {
-    vec![
-        (
-            "aws-key",
-            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>(?:AKIA|ASIA)[A-Z0-9]{16})").unwrap(),
-            true,
-        ),
-        (
-            "github-token",
-            Regex::new(
-                r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})",
-            )
+/// The rulesets differ in the word boundary only (`_BOUNDARY` in `session_redact.py`): `r1`
+/// has Python's Unicode `\b`, so it misses a token directly beside a letter that is not
+/// ASCII; `r2` takes the ASCII boundary too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ruleset {
+    R1,
+    R2,
+}
+
+impl Ruleset {
+    fn named(version: &str) -> Option<Self> {
+        match version {
+            "r1" => Some(Self::R1),
+            "r2" => Some(Self::R2),
+            _ => None,
+        }
+    }
+
+    fn of(version: &str) -> Result<Self, RedactError> {
+        Self::named(version).ok_or_else(|| RedactError::UnsupportedVersion(version.to_owned()))
+    }
+
+    fn rules(self) -> &'static BoundedRules {
+        static R1: LazyLock<BoundedRules> = LazyLock::new(|| BoundedRules::new(r"[^\p{L}\p{N}_]"));
+        static R2: LazyLock<BoundedRules> = LazyLock::new(|| BoundedRules::new("[^A-Za-z0-9_]"));
+        match self {
+            Self::R1 => &R1,
+            Self::R2 => &R2,
+        }
+    }
+
+    fn is_boundary(self, left: Option<char>, right: Option<char>) -> bool {
+        let edge = |word: fn(char) -> bool| left.is_some_and(word) != right.is_some_and(word);
+        edge(is_py_word_char) || (self == Self::R2 && edge(is_ascii_word_char))
+    }
+}
+
+/// The rules that begin at a word boundary. Every one begins with an ASCII letter, so the
+/// boundary is what may stand before it.
+struct BoundedRules {
+    /// Kind, pattern, and whether the token must also end at a boundary.
+    tagged: Vec<(&'static str, Regex, bool)>,
+    bearer: Regex,
+}
+
+impl BoundedRules {
+    fn new(before: &str) -> Self {
+        let rule =
+            |body: &str| Regex::new(&format!(r"(?:^|(?P<pre>{before}))(?P<body>{body})")).unwrap();
+        Self {
+            tagged: vec![
+                ("aws-key", rule(r"(?:AKIA|ASIA)[A-Z0-9]{16}"), true),
+                (
+                    "github-token",
+                    rule(r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,}"),
+                    true,
+                ),
+                ("anthropic-key", rule(r"sk-ant-[A-Za-z0-9_-]{20,}"), false),
+                ("openai-key", rule(r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}"), false),
+                ("slack-token", rule(r"xox[abprs]-[A-Za-z0-9-]{10,}"), false),
+                ("google-api-key", rule(r"AIza[0-9A-Za-z_-]{35}"), true),
+                ("gitlab-token", rule(r"glpat-[A-Za-z0-9_-]{20,}"), false),
+            ],
+            // (?-i): case folding would count ſ and the Kelvin sign as ASCII letters.
+            bearer: Regex::new(&format!(
+                r#"(?i)(?:^|(?P<pre>(?-i:{before})))(?P<body>(?P<g1>author[i\u{{0130}}\u{{0131}}]zat[i\u{{0130}}\u{{0131}}]on["']?[ \t]{{0,16}}[:=][ \t]{{0,16}}["']?bearer[ \t]+)(?P<g2>[^\s\x1c-\x1f"']{{16,}}))"#
+            ))
             .unwrap(),
-            true,
-        ),
-        (
-            "anthropic-key",
-            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>sk-ant-[A-Za-z0-9_-]{20,})").unwrap(),
-            false,
-        ),
-        (
-            "openai-key",
-            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>sk-(?:proj-)?[A-Za-z0-9_-]{20,})")
-                .unwrap(),
-            false,
-        ),
-        (
-            "slack-token",
-            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>xox[abprs]-[A-Za-z0-9-]{10,})")
-                .unwrap(),
-            false,
-        ),
-        (
-            "google-api-key",
-            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>AIza[0-9A-Za-z_-]{35})").unwrap(),
-            true,
-        ),
-        (
-            "gitlab-token",
-            Regex::new(r"(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>glpat-[A-Za-z0-9_-]{20,})").unwrap(),
-            false,
-        ),
-    ]
-});
+        }
+    }
+}
 
 static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -83,11 +111,6 @@ static PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----|[\s\S]*\z)",
     )
     .unwrap()
-});
-
-static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|(?P<pre>[^\p{L}\p{N}_]))(?P<body>(?P<g1>author[i\u{0130}\u{0131}]zat[i\u{0130}\u{0131}]on["']?[ \t]{0,16}[:=][ \t]{0,16}["']?bearer[ \t]+)(?P<g2>[^\s\x1c-\x1f"']{16,}))"#)
-        .unwrap()
 });
 
 // Hand-written negative lookbehind `(?<![a-z0-9+.-])` (case-insensitive)
@@ -122,11 +145,11 @@ static ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Ruleset `r1` redactor implementation.
+/// Redactor of every supported ruleset.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct R1Redactor;
+pub struct RulesetRedactor;
 
-impl R1Redactor {
+impl RulesetRedactor {
     pub fn new() -> Self {
         Self
     }
@@ -174,14 +197,6 @@ fn cfg_value_maskable(value: &str) -> bool {
     char_count(value) >= CFG_MIN_LEN && !is_value_placeholder(value)
 }
 
-fn check_version(version: &str) -> Result<(), RedactError> {
-    if version == RULESET_VERSION {
-        Ok(())
-    } else {
-        Err(RedactError::UnsupportedVersion(version.to_owned()))
-    }
-}
-
 fn hmac_tag(key: &[u8], value: &str) -> String {
     let signing_key = Key::new(HMAC_SHA256, key);
     let sig = sign(&signing_key, value.as_bytes());
@@ -220,9 +235,14 @@ where
 }
 
 #[inline]
+fn is_ascii_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+#[inline]
 fn is_py_word_char(c: char) -> bool {
     if c.is_ascii() {
-        c.is_ascii_alphanumeric() || c == '_'
+        is_ascii_word_char(c)
     } else {
         static NON_ASCII_PY_WORD: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"\A[\p{L}\p{N}]\z").unwrap());
@@ -231,7 +251,8 @@ fn is_py_word_char(c: char) -> bool {
     }
 }
 
-fn apply_prefixed_rule<F>(text: &str, regex: &Regex, end_boundary: bool, mut repl: F) -> String
+/// `end` is the ruleset whose boundary the token must end at, if it must.
+fn apply_prefixed_rule<F>(text: &str, regex: &Regex, end: Option<Ruleset>, mut repl: F) -> String
 where
     F: FnMut(&Captures<'_>, &str, &mut String) -> bool,
 {
@@ -244,17 +265,10 @@ where
             };
             let full = caps.get(0).unwrap();
             let body = caps.name("body").unwrap();
-            if end_boundary {
-                let last_word = body
-                    .as_str()
-                    .chars()
-                    .next_back()
-                    .is_some_and(is_py_word_char);
-                let next_word = segment[body.end()..]
-                    .chars()
-                    .next()
-                    .is_some_and(is_py_word_char);
-                if last_word == next_word {
+            if let Some(ruleset) = end {
+                let left = body.as_str().chars().next_back();
+                let right = segment[body.end()..].chars().next();
+                if !ruleset.is_boundary(left, right) {
                     let step = body.as_str().chars().next().map_or(1, char::len_utf8);
                     search_pos = body.start() + step;
                     continue;
@@ -362,14 +376,14 @@ where
     })
 }
 
-fn one_pass(text: &str, key: &[u8], counts: &mut KindCounts) -> String {
+fn one_pass(text: &str, key: &[u8], counts: &mut KindCounts, ruleset: Ruleset) -> String {
     let mut cur = apply_simple_rule(text, &PRIVATE_KEY_RE, |_, out| {
         bump(counts, "private-key");
         out.push_str("[REDACTED:private-key]");
     });
 
-    for &(kind, ref regex, end_boundary) in TAGGED_RULES.iter() {
-        cur = apply_prefixed_rule(&cur, regex, end_boundary, |_, body, out| {
+    for &(kind, ref regex, ends) in &ruleset.rules().tagged {
+        cur = apply_prefixed_rule(&cur, regex, ends.then_some(ruleset), |_, body, out| {
             bump(counts, kind);
             out.push_str("[REDACTED:");
             out.push_str(kind);
@@ -380,7 +394,7 @@ fn one_pass(text: &str, key: &[u8], counts: &mut KindCounts) -> String {
         });
     }
 
-    cur = apply_prefixed_rule(&cur, &JWT_RE, false, |_, body, out| {
+    cur = apply_prefixed_rule(&cur, &JWT_RE, None, |_, body, out| {
         bump(counts, "jwt");
         out.push_str("[REDACTED:jwt:");
         out.push_str(&hmac_tag(key, body));
@@ -388,7 +402,7 @@ fn one_pass(text: &str, key: &[u8], counts: &mut KindCounts) -> String {
         true
     });
 
-    cur = apply_prefixed_rule(&cur, &BEARER_RE, false, |caps, _, out| {
+    cur = apply_prefixed_rule(&cur, &ruleset.rules().bearer, None, |caps, _, out| {
         bump(counts, "bearer");
         out.push_str(caps.name("g1").unwrap().as_str());
         out.push_str("[REDACTED:bearer]");
@@ -415,7 +429,7 @@ fn one_pass(text: &str, key: &[u8], counts: &mut KindCounts) -> String {
         out.push_str(caps.get(3).unwrap().as_str());
     });
 
-    cur = apply_prefixed_rule(&cur, &CFG_KV_RE, false, |caps, _, out| {
+    cur = apply_prefixed_rule(&cur, &CFG_KV_RE, None, |caps, _, out| {
         let val = caps.name("g2").unwrap().as_str();
         if !cfg_value_maskable(val) {
             return false;
@@ -429,7 +443,13 @@ fn one_pass(text: &str, key: &[u8], counts: &mut KindCounts) -> String {
     cur
 }
 
-fn mask_text(text: &str, key: &[u8], counts: &mut KindCounts, max_chars: usize) -> String {
+fn mask_text(
+    text: &str,
+    key: &[u8],
+    counts: &mut KindCounts,
+    ruleset: Ruleset,
+    max_chars: usize,
+) -> String {
     if char_count(text) > max_chars {
         bump(counts, "oversize");
         return OVERSIZE.to_owned();
@@ -439,7 +459,7 @@ fn mask_text(text: &str, key: &[u8], counts: &mut KindCounts, max_chars: usize) 
     }
     let mut cur = text.to_owned();
     for _ in 0..MAX_PASSES {
-        let next = one_pass(&cur, key, counts);
+        let next = one_pass(&cur, key, counts, ruleset);
         if next == cur {
             break;
         }
@@ -497,6 +517,7 @@ fn scan_text_with_budget(
     value: &str,
     key: &[u8],
     counts: &mut KindCounts,
+    ruleset: Ruleset,
     budget: &mut Budget,
     check: &mut Option<&mut dyn FnMut() -> Result<(), Aborted>>,
 ) -> Result<String, RedactError> {
@@ -507,7 +528,13 @@ fn scan_text_with_budget(
         bump(counts, "oversize");
         return Ok(OVERSIZE.to_owned());
     }
-    Ok(mask_text(value, key, counts, REDACT_MAX_VALUE_CHARS))
+    Ok(mask_text(
+        value,
+        key,
+        counts,
+        ruleset,
+        REDACT_MAX_VALUE_CHARS,
+    ))
 }
 
 /// Iterative deep copy matching Python `_walk` traversal order (LIFO stack).
@@ -515,6 +542,7 @@ fn record_pass(
     record: &Value,
     key: &[u8],
     counts: &mut KindCounts,
+    ruleset: Ruleset,
     mut check: Option<&mut dyn FnMut() -> Result<(), Aborted>>,
 ) -> Result<Value, RedactError> {
     let mut budget = Budget::new();
@@ -551,7 +579,7 @@ fn record_pass(
                     bump(counts, "config-secret");
                     "[REDACTED:config-secret]".to_owned()
                 } else {
-                    scan_text_with_budget(s, key, counts, &mut budget, &mut check)?
+                    scan_text_with_budget(s, key, counts, ruleset, &mut budget, &mut check)?
                 };
                 Value::String(masked)
             }
@@ -561,7 +589,8 @@ fn record_pass(
                 attaches.push(attach);
                 let mut keys_seen = std::collections::HashSet::with_capacity(map.len());
                 for (ok, ov) in map.iter() {
-                    let mut nk = scan_text_with_budget(ok, key, counts, &mut budget, &mut check)?;
+                    let mut nk =
+                        scan_text_with_budget(ok, key, counts, ruleset, &mut budget, &mut check)?;
                     if keys_seen.contains(&nk) {
                         let mut i = 2usize;
                         loop {
@@ -672,13 +701,13 @@ fn strip_ascii_python_ws(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
-impl Redactor for R1Redactor {
+impl Redactor for RulesetRedactor {
     fn ruleset_version(&self) -> &'static str {
         RULESET_VERSION
     }
 
     fn supports(&self, version: &str) -> bool {
-        version == RULESET_VERSION
+        Ruleset::named(version).is_some()
     }
 
     fn load_key(&self, path: &str) -> Result<HmacKey, RedactError> {
@@ -698,12 +727,12 @@ impl Redactor for R1Redactor {
         key: &HmacKey,
         version: &str,
     ) -> Result<(String, KindCounts), RedactError> {
-        check_version(version)?;
+        let ruleset = Ruleset::of(version)?;
         if key.0.is_empty() {
             return Err(RedactError::KeyMissing("hmac key is empty".to_owned()));
         }
         let mut counts = BTreeMap::new();
-        let out = mask_text(text, &key.0, &mut counts, REDACT_MAX_VALUE_CHARS);
+        let out = mask_text(text, &key.0, &mut counts, ruleset, REDACT_MAX_VALUE_CHARS);
         Ok((out, counts))
     }
 
@@ -713,12 +742,12 @@ impl Redactor for R1Redactor {
         key: &HmacKey,
         version: &str,
     ) -> Result<(Json, KindCounts), RedactError> {
-        check_version(version)?;
+        let ruleset = Ruleset::of(version)?;
         if key.0.is_empty() {
             return Err(RedactError::KeyMissing("hmac key is empty".to_owned()));
         }
         let mut counts = BTreeMap::new();
-        let out = record_pass(record, &key.0, &mut counts, None)?;
+        let out = record_pass(record, &key.0, &mut counts, ruleset, None)?;
         Ok((out, counts))
     }
 
@@ -728,9 +757,9 @@ impl Redactor for R1Redactor {
         version: &str,
         check: Option<&mut dyn FnMut() -> Result<(), Aborted>>,
     ) -> Result<Vec<String>, RedactError> {
-        check_version(version)?;
+        let ruleset = Ruleset::of(version)?;
         let mut counts = BTreeMap::new();
-        record_pass(record, DETECT_KEY, &mut counts, check)?;
+        record_pass(record, DETECT_KEY, &mut counts, ruleset, check)?;
         Ok(counts.into_keys().collect())
     }
 
@@ -740,9 +769,9 @@ impl Redactor for R1Redactor {
         version: &str,
         max_chars: usize,
     ) -> Result<Vec<String>, RedactError> {
-        check_version(version)?;
+        let ruleset = Ruleset::of(version)?;
         let mut counts = BTreeMap::new();
-        mask_text(text, DETECT_KEY, &mut counts, max_chars);
+        mask_text(text, DETECT_KEY, &mut counts, ruleset, max_chars);
         Ok(counts.into_keys().collect())
     }
 }
@@ -779,22 +808,31 @@ mod tests {
 
     #[test]
     fn conformance_session_redact_r1() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../memory-mcp/conformance/session_redact_r1.jsonl"
+        conformance("r1", 54_472);
+    }
+
+    #[test]
+    fn conformance_session_redact_r2() {
+        conformance(RULESET_VERSION, 56_452);
+    }
+
+    fn conformance(ruleset: &str, vectors: usize) {
+        let path = format!(
+            "{}/../../../memory-mcp/conformance/session_redact_{ruleset}.jsonl",
+            env!("CARGO_MANIFEST_DIR")
         );
         let data = fs::read_to_string(path).expect("read conformance file");
         let mut lines = data.lines();
         let header: Value = serde_json::from_str(lines.next().expect("header")).unwrap();
         assert_eq!(header["format"], "ccs-redact-conformance/1");
-        assert_eq!(header["ruleset"], "r1");
+        assert_eq!(header["ruleset"], ruleset);
         let key_hex = header["hmac_key_hex"].as_str().unwrap();
         let key_bytes: Vec<u8> = (0..key_hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&key_hex[i..i + 2], 16).unwrap())
             .collect();
         let key = HmacKey(key_bytes);
-        let redactor = R1Redactor::new();
+        let redactor = RulesetRedactor::new();
 
         let mut checked = 0usize;
         let mut mask_line_record = 0usize;
@@ -827,7 +865,7 @@ mod tests {
             match op {
                 "redact_text" => {
                     let s = input.as_str().unwrap();
-                    let (out, counts) = redactor.redact_text(s, &row_key, "r1").unwrap();
+                    let (out, counts) = redactor.redact_text(s, &row_key, ruleset).unwrap();
                     let want_out = expect["output"].as_str().unwrap();
                     let want_counts: KindCounts =
                         serde_json::from_value(expect["counts"].clone()).unwrap();
@@ -842,7 +880,7 @@ mod tests {
                         .and_then(|k| k.get("max_chars"))
                         .and_then(Value::as_u64)
                         .map_or(REDACT_MAX_VALUE_CHARS, |n| n as usize);
-                    let got = redactor.detect_text(s, "r1", max_chars).unwrap();
+                    let got = redactor.detect_text(s, ruleset, max_chars).unwrap();
                     let want: Vec<String> = serde_json::from_value(expect).unwrap();
                     if got != want {
                         failures.push(format!(
@@ -852,7 +890,7 @@ mod tests {
                     checked += 1;
                 }
                 "redact_record" => {
-                    let (out, counts) = redactor.redact_record(&input, &row_key, "r1").unwrap();
+                    let (out, counts) = redactor.redact_record(&input, &row_key, ruleset).unwrap();
                     let want_out = &expect["output"];
                     let want_counts: KindCounts =
                         serde_json::from_value(expect["counts"].clone()).unwrap();
@@ -862,7 +900,7 @@ mod tests {
                     checked += 1;
                 }
                 "detect_record" => {
-                    let got = redactor.detect_record(&input, "r1", None).unwrap();
+                    let got = redactor.detect_record(&input, ruleset, None).unwrap();
                     let want: Vec<String> = serde_json::from_value(expect).unwrap();
                     if got != want {
                         failures.push(format!(
@@ -891,7 +929,7 @@ mod tests {
                                     && rec.as_object().is_some_and(Map::is_empty))
                             {
                                 let (out, counts) =
-                                    redactor.redact_record(&rec, &row_key, "r1").unwrap();
+                                    redactor.redact_record(&rec, &row_key, ruleset).unwrap();
                                 let want_counts: KindCounts =
                                     serde_json::from_value(expect["counts"].clone()).unwrap();
                                 if out != want_rec || counts != want_counts {
@@ -908,7 +946,7 @@ mod tests {
                         "text" => {
                             if let Ok(s) = std::str::from_utf8(&raw_bytes) {
                                 let (out, counts) =
-                                    redactor.redact_text(s, &row_key, "r1").unwrap();
+                                    redactor.redact_text(s, &row_key, ruleset).unwrap();
                                 let want_out = expect["output"].as_str().unwrap();
                                 let want_counts: KindCounts =
                                     serde_json::from_value(expect["counts"].clone()).unwrap();
@@ -932,7 +970,7 @@ mod tests {
                 other => panic!("unexpected op {other} at line {idx}"),
             }
         }
-        assert_eq!(checked, 54_472);
+        assert_eq!(checked, vectors);
         assert_eq!(mask_line_record + mask_line_non_rfc_json, 61);
         assert!(mask_line_record >= 25);
         assert_eq!(mask_line_text, 15);
@@ -948,7 +986,7 @@ mod tests {
 
     #[test]
     fn deep_nesting_and_abort_and_keys() {
-        let r = R1Redactor::new();
+        let r = RulesetRedactor::new();
         let key = test_key();
 
         // 10,000-deep array
@@ -956,9 +994,13 @@ mod tests {
         for _ in 0..10_000 {
             val = Value::Array(vec![val]);
         }
-        let (out, counts) = r.redact_record(&val, &key, "r1").unwrap();
+        let (out, counts) = r.redact_record(&val, &key, RULESET_VERSION).unwrap();
         assert_eq!(counts.get("github-token"), Some(&1));
-        assert!(r.detect_record(&out, "r1", None).unwrap().is_empty());
+        assert!(
+            r.detect_record(&out, RULESET_VERSION, None)
+                .unwrap()
+                .is_empty()
+        );
 
         // Prevent recursive Drop stack overflow in test teardown for 10,000-deep Value
         fn drop_iter(mut v: Value) {
@@ -996,7 +1038,9 @@ mod tests {
             calls += 1;
             if calls >= 2 { Err(Aborted) } else { Ok(()) }
         };
-        let err = r.detect_record(&rec, "r1", Some(&mut check)).unwrap_err();
+        let err = r
+            .detect_record(&rec, RULESET_VERSION, Some(&mut check))
+            .unwrap_err();
         assert_eq!(err, RedactError::Aborted);
 
         // Unsupported version & empty key
@@ -1005,7 +1049,7 @@ mod tests {
             Err(RedactError::UnsupportedVersion(_))
         ));
         assert!(matches!(
-            r.redact_text("x", &HmacKey(vec![]), "r1"),
+            r.redact_text("x", &HmacKey(vec![]), RULESET_VERSION),
             Err(RedactError::KeyMissing(_))
         ));
     }
@@ -1013,7 +1057,7 @@ mod tests {
     #[test]
     fn measure_m4_p95_latency() {
         // Measure M4 p95 on a realistic 512 KiB / 500-record segment (well below 1.623 s)
-        let r = R1Redactor::new();
+        let r = RulesetRedactor::new();
         let _key = test_key();
         let sample_rec = serde_json::json!({
             "type": "assistant",
@@ -1032,7 +1076,7 @@ mod tests {
         for _ in 0..20 {
             let t0 = Instant::now();
             for rec in &records {
-                let _ = r.detect_record(rec, "r1", None).unwrap();
+                let _ = r.detect_record(rec, RULESET_VERSION, None).unwrap();
             }
             durations_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1045,12 +1089,12 @@ mod tests {
 
     #[test]
     fn redact_record_preserves_input_key_order() {
-        let r = R1Redactor::new();
+        let r = RulesetRedactor::new();
         let key = test_key();
         let tok = format!("ghp_{}", "A".repeat(36));
         let raw = format!(r#"{{"z":"{tok}","a":"plain","m":1}}"#);
         let rec: Value = serde_json::from_str(&raw).unwrap();
-        let (out, _) = r.redact_record(&rec, &key, "r1").unwrap();
+        let (out, _) = r.redact_record(&rec, &key, RULESET_VERSION).unwrap();
         let serialized = serde_json::to_string(&out).unwrap();
         assert!(
             serialized.starts_with(r#"{"z":"[REDACTED:github-token:"#)
@@ -1061,14 +1105,14 @@ mod tests {
 
     #[test]
     fn adversarial_no_quadratic_rescan() {
-        let r = R1Redactor::new();
+        let r = RulesetRedactor::new();
         let key = test_key();
         for s in [
             "xsk-".repeat(50_000),
             format!("{}{}", "a".repeat(50), "secret=").repeat(3_500),
         ] {
             let t0 = Instant::now();
-            let _ = r.redact_text(&s, &key, "r1").unwrap();
+            let _ = r.redact_text(&s, &key, RULESET_VERSION).unwrap();
             let elapsed = t0.elapsed();
             assert!(
                 elapsed.as_secs_f64() < 2.0,
@@ -1079,14 +1123,15 @@ mod tests {
 
     #[test]
     fn google_api_key_rejected_end_boundary_retries_from_start_plus_one() {
-        let r = R1Redactor::new();
+        let r = RulesetRedactor::new();
         let key = test_key();
         let s = format!("AIza{}-AIza{}", "a".repeat(9), "b".repeat(35));
-        let (out, counts) = r.redact_text(&s, &key, "r1").unwrap();
+        let (out, counts) = r.redact_text(&s, &key, RULESET_VERSION).unwrap();
         assert_eq!(counts.get("google-api-key"), Some(&1), "out={out}");
         assert!(out.starts_with(&format!("AIza{}-[REDACTED:google-api-key:", "a".repeat(9))));
         assert_eq!(
-            r.detect_text(&s, "r1", REDACT_MAX_VALUE_CHARS).unwrap(),
+            r.detect_text(&s, RULESET_VERSION, REDACT_MAX_VALUE_CHARS)
+                .unwrap(),
             vec!["google-api-key"]
         );
     }

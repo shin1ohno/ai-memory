@@ -21,8 +21,8 @@ Under an exclusive lock file (a second run exits at once) it:
   (c) re-masks the archive and ES in place for sessions whose `redact_version`
       is older than session_redact.RULESET_VERSION. The HMAC key is read from
       SESSION_REDACT_KEY_FILE; without it the step is skipped and counted as an
-      error (there is nothing to do while every session is on the current
-      ruleset, so r1 needs no key);
+      error (nothing is read while every session is on the current ruleset; the
+      step from r1 to r2 is the first that needs the key);
   (d) records the run in the memory-stats index (run_kind=session-maint,
       written_at = the run time), which is where /status reads
       `last_retention_run` from.

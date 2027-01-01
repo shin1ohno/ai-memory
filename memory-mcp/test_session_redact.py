@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for session_redact (design spec §6.2, ruleset r1).
+"""Tests for session_redact (design spec §6.2, rulesets r1 and r2).
 
 Every fake secret here is synthetic and obviously fake (runs of one letter);
 none matches a real key checksum. Stdlib only: runs on a bare python3.
@@ -133,6 +133,88 @@ class Vectors(unittest.TestCase):
         self.assertEqual(counts, {"github-token": 1})
 
 
+# One token for every rule that has a word boundary.
+BOUNDED = {
+    "aws-key": "AKIA" + "Z" * 16,
+    "github-token": "ghp_" + A36,
+    "github-pat": "github_pat_" + "a_" * 31,
+    "anthropic-key": "sk-ant-" + "a" * 24,
+    "openai-key": "sk-proj-" + "b" * 24,
+    "slack-token": "xoxb-" + "1" * 12,
+    "google-api-key": "AIza" + "C" * 35,
+    "gitlab-token": "glpat-" + "d" * 20,
+    "bearer": "Authorization: Bearer " + "h" * 20,
+}
+# The rules that also end at one and do not take "_" into the token.
+ENDED = ("aws-key", "github-token", "google-api-key")
+
+
+class BesideALetter(unittest.TestCase):
+    """r2: a token written directly after or before a letter that is not ASCII."""
+
+    LETTERS = {"hiragana": "は", "katakana": "ン", "kanji": "鍵", "simplified": "钥",
+               "hangul": "는", "cyrillic": "ю", "greek": "λ", "latin": "é",
+               "full-width letter": "Ａ", "full-width digit": "１", "long vowel": "ー"}
+
+    def expect(self, kind):
+        kind = "github-token" if kind == "github-pat" else kind
+        return kind, (r"Authorization: Bearer \[REDACTED:bearer\]" if kind == "bearer"
+                      else r"\[REDACTED:%s:[0-9a-f]{8}\]" % kind)
+
+    def test_masked_after_and_before(self):
+        for name, token in BOUNDED.items():
+            kind, masked = self.expect(name)
+            for script, letter in self.LETTERS.items():
+                with self.subTest(rule=name, script=script):
+                    after = letter + token
+                    self.assertRegex(redact(after), "^" + letter + masked + "$")
+                    self.assertEqual(sr.detect_text(after), [kind])
+                    both = letter + token + letter
+                    # A bearer value runs to the next space, so it takes the letter.
+                    tail = "" if kind == "bearer" else letter
+                    self.assertRegex(redact(both), "^" + letter + masked + tail + "$")
+                    self.assertRegex(redact(token + letter), "^" + masked + tail + "$")
+                    self.assertEqual(sr.detect_record({letter + token: both}), [kind])
+                    self.assertEqual(sr.detect_text(redact(both)), [])
+
+    def test_sentences(self):
+        token = BOUNDED["github-token"]
+        for text in ("トークンは%sです。", "令牌是%s，请勿外传", "토큰은%s입니다", "ключ%sготов", "ｔｏｋｅｎ%s"):
+            self.assertRegex(redact(text % token),
+                             "^" + text % r"\[REDACTED:github-token:[0-9a-f]{8}\]" + "$")
+
+    def test_ascii_word_before_or_after_stays(self):
+        for name, token in BOUNDED.items():
+            for c in "aZ0_":
+                with self.subTest(rule=name, before=c):
+                    for text in (c + token, "は" + c + token):
+                        self.assertEqual(redact(text), text)
+        for name in ENDED:
+            with self.subTest(rule=name, after="_"):
+                for text in (BOUNDED[name] + "_", "は" + BOUNDED[name] + "_は"):
+                    self.assertEqual(redact(text), text)
+        for text in ("は" + "AKIA" + "Z" * 17 + "は", "は" + "AKIA" + "Z" * 15 + "は",
+                     "は" + "AIza" + "C" * 36 + "は", "は" + "ghp_" + "A" * 35 + "は"):
+            self.assertEqual(redact(text), text)
+
+    def test_r1_is_as_it_was(self):
+        """The server scans a client on r1 with r1's rules."""
+        for name, token in BOUNDED.items():
+            with self.subTest(rule=name):
+                text = "は" + token
+                self.assertEqual(sr.redact_text(text, KEY, "r1"), (text, {}))
+                self.assertEqual(sr.detect_record({"t": text}, "r1"), [])
+                self.assertEqual(sr.redact_text("は " + token, KEY, "r1"),
+                                 sr.redact_text("は " + token, KEY, "r2"))
+
+    def test_r2_masks_what_r1_masked(self):
+        """A key that ends in "-": only the Unicode boundary is there before は."""
+        for after in ("は", "a"):
+            text = "AIza" + "C" * 34 + "-" + after
+            self.assertEqual(sr.detect_text(text, "r1"), ["google-api-key"])
+            self.assertEqual(sr.detect_text(text, "r2"), ["google-api-key"])
+
+
 class FixedPoint(unittest.TestCase):
     FRAGMENTS = [v[0] for v in VECTORS.values()] + [v[1] for v in VECTORS.values()] + [
         "[REDACTED:bearer]", "[REDACTED:github-token:0123abcd]", "Authorization: Bearer ",
@@ -160,7 +242,7 @@ class FixedPoint(unittest.TestCase):
             if not sr._ANCHOR_RE.search(s):
                 skipped += 1
                 counts = {}
-                self.assertEqual(sr._one_pass(s, KEY, counts), s, repr(s))
+                self.assertEqual(sr._one_pass(s, KEY, counts, sr.RULESET_VERSION), s, repr(s))
                 self.assertEqual(counts, {}, repr(s))
         self.assertGreater(skipped, 1000)
 
@@ -228,7 +310,7 @@ class Keys(unittest.TestCase):
             sr.redact_text("x", KEY, "r0")
         with self.assertRaises(ValueError):
             sr.detect_record({}, "r9")
-        self.assertEqual(sr.RULESET_VERSION, "r1")
+        self.assertEqual(sr.RULESET_VERSION, "r2")
 
 
 class Adversarial(unittest.TestCase):
