@@ -111,12 +111,12 @@ pub struct Caller {
 // B1: redaction (session_redact.py, C-SES-4)
 // ---------------------------------------------------------------------------------------
 
-/// `MAX_VALUE_CHARS` (`session_redact.py:70`): a longer string becomes `[REDACTED:oversize]`.
+/// `MAX_VALUE_CHARS` (`session_redact.py:73`): a longer string becomes `[REDACTED:oversize]`.
 pub const REDACT_MAX_VALUE_CHARS: usize = 1_000_000;
-/// `MAX_RECORD_CHARS` (`session_redact.py:71`).
+/// `MAX_RECORD_CHARS` (`session_redact.py:74`).
 pub const REDACT_MAX_RECORD_CHARS: usize = 4_000_000;
 
-/// The HMAC key that tags masked values (`load_key`, `session_redact.py:49`).
+/// The HMAC key that tags masked values (`load_key`, `session_redact.py:52`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct HmacKey(pub Vec<u8>);
 
@@ -133,10 +133,10 @@ pub struct Aborted;
 /// Redaction failures. Messages never carry a value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RedactError {
-    /// `KeyMissing` (`session_redact.py:44`): key file absent, unreadable or empty. Callers
+    /// `KeyMissing` (`session_redact.py:47`): key file absent, unreadable or empty. Callers
     /// fail closed.
     KeyMissing(String),
-    /// `_check_version` (`:142`): the ruleset is not in `SUPPORTED_VERSIONS`.
+    /// `_check_version` (`:160`): the ruleset is not in `SUPPORTED_VERSIONS`.
     UnsupportedVersion(String),
     /// The `check` callback of [`Redactor::detect_record`] returned [`Aborted`].
     Aborted,
@@ -154,21 +154,21 @@ impl fmt::Display for RedactError {
 
 impl std::error::Error for RedactError {}
 
-/// Session secret masking, ruleset `r1`. Must reproduce every vector of
-/// `memory-mcp/conformance/session_redact_r1.jsonl` byte for byte (C-SES-4).
+/// Session secret masking, rulesets `r1` and `r2`. Must reproduce every vector of
+/// `memory-mcp/conformance/session_redact_<ruleset>.jsonl` byte for byte (C-SES-4).
 ///
 /// Owner: B1. Consumers: B3 (ingest scan, `/blob`, `jsonl_path` check), B4 (remask).
 pub trait Redactor: Send + Sync {
-    /// `RULESET_VERSION` (`session_redact.py:40`), `"r1"`.
+    /// `RULESET_VERSION` (`session_redact.py:41`), `"r2"`.
     fn ruleset_version(&self) -> &'static str;
 
-    /// Membership in `SUPPORTED_VERSIONS` (`:41`; used at `sessions_app.py:1011`).
+    /// Membership in `SUPPORTED_VERSIONS` (`:44`; used at `sessions_app.py:1011`).
     fn supports(&self, version: &str) -> bool;
 
-    /// `load_key` (`:49`): read the key file, surrounding whitespace trimmed.
+    /// `load_key` (`:52`): read the key file, surrounding whitespace trimmed.
     fn load_key(&self, path: &str) -> Result<HmacKey, RedactError>;
 
-    /// `redact_text` (`:237`): mask one string to a fixed point.
+    /// `redact_text` (`:256`): mask one string to a fixed point.
     fn redact_text(
         &self,
         text: &str,
@@ -176,7 +176,7 @@ pub trait Redactor: Send + Sync {
         version: &str,
     ) -> Result<(String, KindCounts), RedactError>;
 
-    /// `redact_record` (`:331`): mask every string value and dict key of a parsed record.
+    /// `redact_record` (`:350`): mask every string value and dict key of a parsed record.
     fn redact_record(
         &self,
         record: &Json,
@@ -184,7 +184,7 @@ pub trait Redactor: Send + Sync {
         version: &str,
     ) -> Result<(Json, KindCounts), RedactError>;
 
-    /// `detect_record` (`:343`): sorted kinds of secrets still present, `oversize` included.
+    /// `detect_record` (`:362`): sorted kinds of secrets still present, `oversize` included.
     /// `check` runs before each string is scanned; an `Err(Aborted)` stops the scan and
     /// surfaces as [`RedactError::Aborted`] (the server's CPU budget, C-SES-3).
     fn detect_record(
@@ -194,7 +194,7 @@ pub trait Redactor: Send + Sync {
         check: Option<&mut dyn FnMut() -> Result<(), Aborted>>,
     ) -> Result<Vec<String>, RedactError>;
 
-    /// `detect_text` (`:356`): `detect_record` for one bare string with a caller-chosen cap.
+    /// `detect_text` (`:375`): `detect_record` for one bare string with a caller-chosen cap.
     fn detect_text(
         &self,
         text: &str,
