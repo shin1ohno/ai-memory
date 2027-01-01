@@ -266,7 +266,7 @@ def line(uuid, text, ts="2026-10-01T10:00:00Z", **kw):
 
 
 def segment_body(lines, offset, end_offset=None, generation=0, host="pro-dev", sid=SID,
-                 kind="main", pdir=PDIR, version="r1", **file_extra):
+                 kind="main", pdir=PDIR, version="r2", **file_extra):
     payload = "".join(x + "\n" for x in lines).encode()
     return {
         "client": {"host": host, "client_version": "test", "redact_version": version},
@@ -379,7 +379,7 @@ class Gate(Base):
         r = self.c.get(PREFIX + "/status", headers=PRO_DEV)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["caller_host"], "pro-dev")
-        self.assertEqual(r.json()["redact_version"], "r1")
+        self.assertEqual(r.json()["redact_version"], "r2")
         self.assertIsNone(self.c.get(PREFIX + "/status", headers=OPERATOR).json()["caller_host"])
 
     def test_not_ready_is_503_except_status(self):
@@ -481,6 +481,16 @@ class Ingest(Base):
                                     "kinds": ["config-secret", "github-token"]})
         self.assertNotIn(tok, r.text)
         self.assertFalse(FAKE.indices.get("memory-session"))
+
+    def test_rescan_uses_the_declared_ruleset(self):
+        """A client still on r1 is not refused for what only r2 sees; the
+        session keeps "r1", so maintenance masks it later."""
+        lines = [line("u1", "トークンはghp_" + "A" * 36)]
+        r = self.ingest(segment_body(lines, 0))
+        self.assertEqual((r.status_code, r.json().get("kinds")), (422, ["github-token"]), r.text)
+        r = self.ingest(segment_body(lines, 0, version="r1"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.session(r.json()["session_key"])["redact_version"], "r1")
 
     def test_masked_input_passes_rescan(self):
         rec = json.loads(line("u2", "token ghp_" + "A" * 36 + " and Authorization: Bearer "
@@ -1696,7 +1706,7 @@ class ServerWiring(unittest.TestCase):
 
     def test_parse_and_redact_versions_exposed(self):
         self.assertEqual(sessions_parse.PARSER_VERSION, "p3")
-        self.assertEqual(session_redact.RULESET_VERSION, "r1")
+        self.assertEqual(session_redact.RULESET_VERSION, "r2")
 
 
 if __name__ == "__main__":

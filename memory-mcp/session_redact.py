@@ -12,7 +12,7 @@ stdlib-only and free of any import from this directory.
 
 Frozen API (shared contract):
 
-    RULESET_VERSION = "r1"
+    RULESET_VERSION = "r2"
     load_key(path) -> bytes                     raises KeyMissing
     redact_record(record, key, version) -> (masked deep copy, {kind: count})
     redact_text(text, key, version) -> (masked text, {kind: count})
@@ -37,8 +37,11 @@ import hmac
 import os
 import re
 
-RULESET_VERSION: str = "r1"
-SUPPORTED_VERSIONS = frozenset({"r1"})
+# What a client declares and the server re-masks older sessions to.
+RULESET_VERSION: str = "r2"
+# What the server still accepts: a client on r1 is scanned with r1's rules, not
+# answered 422 (it would drop the line) for a secret r1 cannot see.
+SUPPORTED_VERSIONS = frozenset({"r1", "r2"})
 
 
 class KeyMissing(Exception):
@@ -73,8 +76,16 @@ MAX_KEY_NAME_CHARS = 128
 OVERSIZE = "[REDACTED:oversize]"
 
 # --------------------------------------------------------------------------- #
-# Ruleset r1
+# Rulesets r1 and r2
 # --------------------------------------------------------------------------- #
+# They differ in the word boundary only. `\b` in a str pattern is the Unicode
+# boundary: "は" is a word character, so there is none between "トークンは" and
+# "ghp_...", and r1 misses a token written directly after or before Japanese,
+# Chinese, Korean, Cyrillic or full-width letters. r2 also takes the ASCII
+# boundary. It keeps the Unicode one beside it so that r2 masks everything r1
+# masks: a google-api-key may end in "-", and "-は" is a boundary only there.
+_BOUNDARY = {"r1": r"\b", "r2": r"(?:\b|(?a:\b))"}
+
 # A placeholder this module (or an older client of it) produced. Text inside one
 # is never scanned again.
 PLACEHOLDER_RE = re.compile(r"\[REDACTED:[a-z0-9-]+(?::[0-9a-f]{8})?\]")
@@ -90,16 +101,22 @@ PLACEHOLDER_RE = re.compile(r"\[REDACTED:[a-z0-9-]+(?::[0-9a-f]{8})?\]")
 # Kinds whose matched value is high-entropy: tagged with an 8-hex HMAC so that a
 # leaked token can be traced across sessions. Order matters: anthropic-key must
 # run before openai-key (both start with `sk-`).
-_TAGGED = (
-    ("aws-key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
-    ("github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{60,}\b")),
-    ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
-    ("openai-key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
-    ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
-    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-    ("gitlab-token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
-    ("jwt", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
-)
+def _tagged(b: str) -> tuple:
+    return (
+        ("aws-key", re.compile(b + r"(?:AKIA|ASIA)[A-Z0-9]{16}" + b)),
+        ("github-token", re.compile(
+            b + r"gh[pousr]_[A-Za-z0-9]{36,}" + b + "|" + b + r"github_pat_[A-Za-z0-9_]{60,}" + b)),
+        ("anthropic-key", re.compile(b + r"sk-ant-[A-Za-z0-9_-]{20,}")),
+        ("openai-key", re.compile(b + r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
+        ("slack-token", re.compile(b + r"xox[abprs]-[A-Za-z0-9-]{10,}")),
+        ("google-api-key", re.compile(b + r"AIza[0-9A-Za-z_-]{35}" + b)),
+        ("gitlab-token", re.compile(b + r"glpat-[A-Za-z0-9_-]{20,}")),
+        ("jwt", re.compile(
+            r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    )
+
+
+_TAGGED = {version: _tagged(b) for version, b in _BOUNDARY.items()}
 
 # A truncated block (BEGIN without END, e.g. a capped tool_result) is masked to
 # the end of the string: half a private key is still a private key.
@@ -109,8 +126,9 @@ _PRIVATE_KEY_RE = re.compile(
 
 # Only the value is replaced; the header name stays readable. Also accepts the
 # JSON / dict spelling `"Authorization": "Bearer ..."`.
-_BEARER_RE = re.compile(
-    r"(?i)(\bauthorization[\"']?[ \t]{0,16}[:=][ \t]{0,16}[\"']?bearer[ \t]+)([^\s\"']{16,})")
+_BEARER_RE = {version: re.compile(
+    r"(?i)(" + b + r"authorization[\"']?[ \t]{0,16}[:=][ \t]{0,16}[\"']?bearer[ \t]+)([^\s\"']{16,})")
+    for version, b in _BOUNDARY.items()}
 
 _URL_CRED_RE = re.compile(
     r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://[^\s/:@]+:)([^\s/@]+)(@)")
@@ -162,7 +180,7 @@ def _outside_placeholders(text: str, fn) -> str:
     return "".join(out)
 
 
-def _one_pass(text: str, key: bytes, counts: dict) -> str:
+def _one_pass(text: str, key: bytes, counts: dict, version: str) -> str:
     """One application of every rule, in order."""
 
     def bump(kind):
@@ -180,9 +198,9 @@ def _one_pass(text: str, key: bytes, counts: dict) -> str:
         text = _outside_placeholders(text, sub)
 
     rule(_PRIVATE_KEY_RE, "private-key", lambda m: "[REDACTED:private-key]")
-    for kind, regex in _TAGGED:
+    for kind, regex in _TAGGED[version]:
         rule(regex, kind, lambda m, kind=kind: f"[REDACTED:{kind}:{_tag(key, m.group(0))}]")
-    rule(_BEARER_RE, "bearer", lambda m: m.group(1) + "[REDACTED:bearer]")
+    rule(_BEARER_RE[version], "bearer", lambda m: m.group(1) + "[REDACTED:bearer]")
     rule(_URL_CRED_RE, "url-credential",
          lambda m: m.group(1) + "[REDACTED:url-credential]" + m.group(3))
 
@@ -219,7 +237,8 @@ _ANCHOR_RE = re.compile(
     r"|(?i:authorization|secret|token|passw|api[_-]?key|credential|private)")
 
 
-def _mask_text(text: str, key: bytes, counts: dict, max_chars: int = MAX_VALUE_CHARS) -> str:
+def _mask_text(text: str, key: bytes, counts: dict, version: str,
+               max_chars: int = MAX_VALUE_CHARS) -> str:
     """The capped fixed-point loop shared by redaction and detection."""
     if len(text) > max_chars:
         counts["oversize"] = counts.get("oversize", 0) + 1
@@ -227,7 +246,7 @@ def _mask_text(text: str, key: bytes, counts: dict, max_chars: int = MAX_VALUE_C
     if not _ANCHOR_RE.search(text):
         return text
     for _ in range(_MAX_PASSES):
-        new = _one_pass(text, key, counts)
+        new = _one_pass(text, key, counts, version)
         if new == text:
             break
         text = new
@@ -242,7 +261,7 @@ def redact_text(text: str, key: bytes, version: str = RULESET_VERSION) -> tuple[
     if not key:
         raise KeyMissing("hmac key is empty")
     counts: dict[str, int] = {}
-    return _mask_text(text, key, counts), counts
+    return _mask_text(text, key, counts, version), counts
 
 
 # Detection masks a throwaway copy with this key and keeps only the counts, so
@@ -307,7 +326,7 @@ class _Budget:
         return self.used <= MAX_RECORD_CHARS
 
 
-def _record_pass(record, key: bytes, counts: dict, check=None):
+def _record_pass(record, key: bytes, counts: dict, version: str, check=None):
     budget = _Budget()
 
     def text(value):
@@ -316,7 +335,7 @@ def _record_pass(record, key: bytes, counts: dict, check=None):
         if not budget.take(len(value)):
             counts["oversize"] = counts.get("oversize", 0) + 1
             return OVERSIZE
-        return _mask_text(value, key, counts)
+        return _mask_text(value, key, counts, version)
 
     def on_str(value, name):
         if _dict_key_secret(name, value):
@@ -337,7 +356,7 @@ def redact_record(record, key: bytes, version: str = RULESET_VERSION) -> tuple[o
     if not key:
         raise KeyMissing("hmac key is empty")
     counts: dict[str, int] = {}
-    return _record_pass(record, key, counts), counts
+    return _record_pass(record, key, counts, version), counts
 
 
 def detect_record(record, version: str = RULESET_VERSION, _check=None) -> list[str]:
@@ -349,7 +368,7 @@ def detect_record(record, version: str = RULESET_VERSION, _check=None) -> list[s
     counts: dict[str, int] = {}
     # _check (server only): called before each string is scanned, so a caller's
     # wall-clock budget can stop a record mid-way; it raises to abort.
-    _record_pass(record, _DETECT_KEY, counts, _check)
+    _record_pass(record, _DETECT_KEY, counts, version, _check)
     return sorted(counts)
 
 
@@ -359,7 +378,7 @@ def detect_text(text: str, version: str = RULESET_VERSION,
     caller's to choose)."""
     _check_version(version)
     counts: dict[str, int] = {}
-    _mask_text(text, _DETECT_KEY, counts, max_chars)
+    _mask_text(text, _DETECT_KEY, counts, version, max_chars)
     return sorted(counts)
 
 

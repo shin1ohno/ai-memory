@@ -10,7 +10,7 @@ Covers: the 365-day retention boundary (364 d kept, 366 d deleted with its
 message docs and archive objects), the purge-marker sweep (stragglers removed,
 markers older than 30 days dropped), pending-embedding retry on success and on
 provider failure, re-mask with a fake newer ruleset (archive objects, chunk
-sha256, message text, title; and the r1 no-op), a missing HMAC key, the run
+sha256, message text, title; the step from r1 to r2; and the no-op on the current ruleset), a missing HMAC key, the run
 record /status reads, the lock that keeps two runs apart, and the re-mask
 rollback on every failure after an object was rewritten (ES 500, a failed
 object put, a 409, a tampered later chunk, and a rollback that fails itself).
@@ -209,7 +209,7 @@ def sid(n: int) -> str:
     return f"{n:08x}-0000-0000-0000-000000000000"
 
 
-def make_session(n: int, *, updated_days: float, host="pro-dev", version="r1", lines=None,
+def make_session(n: int, *, updated_days: float, host="pro-dev", version="r2", lines=None,
                  messages=2, blob=None):
     """A session doc with one archived main chunk, `messages` message docs and
     an optional tool-results blob. Returns its session_key."""
@@ -337,23 +337,23 @@ class Embeddings(Base):
 SECRET2 = "FAKESECRETV2"
 
 
-class FakeR2:
-    """A ruleset newer than r1 that additionally masks SECRET2."""
+class FakeR3:
+    """A ruleset newer than r2 that additionally masks SECRET2."""
 
     def __enter__(self):
         self.saved = (session_redact.RULESET_VERSION, session_redact.redact_text,
                       session_redact.redact_record)
 
-        def text(t, key, version="r2"):
-            assert version == "r2" and key
+        def text(t, key, version="r3"):
+            assert version == "r3" and key
             n = t.count(SECRET2)
             return t.replace(SECRET2, "[REDACTED:fake]"), ({"fake": n} if n else {})
 
-        def record(r, key, version="r2"):
+        def record(r, key, version="r3"):
             out = json.loads(json.dumps(r).replace(SECRET2, "[REDACTED:fake]"))
             return out, {}
 
-        session_redact.RULESET_VERSION = "r2"
+        session_redact.RULESET_VERSION = "r3"
         session_redact.redact_text = text
         session_redact.redact_record = record
         return self
@@ -381,7 +381,7 @@ class Remask(Base):
         FAKE.put(SI, key, src)
         return key
 
-    def test_r1_is_noop(self):
+    def test_current_ruleset_is_noop(self):
         key = self._session()
         before = (copy.deepcopy(FAKE.src(SI, key)), dict(BACKEND.objects))
         out = self.run_maint()
@@ -393,13 +393,13 @@ class Remask(Base):
     def test_newer_ruleset_remasks_in_place(self):
         key = self._session()
         self._key_file()
-        with FakeR2():
+        with FakeR3():
             out = self.run_maint()
             self.assertEqual(out["status"], "ok", out)
             self.assertEqual(out["remasked_sessions"], 1)
             self.assertEqual(out["remasked_objects"], 2)
             src = FAKE.src(SI, key)
-            self.assertEqual(src["redact_version"], "r2")
+            self.assertEqual(src["redact_version"], "r3")
             self.assertNotIn(SECRET2, src["title"])
             # The download path's own checks (contiguity + per-chunk sha256) pass.
             got = asyncio.run(sa._get_session(key))
@@ -412,30 +412,45 @@ class Remask(Base):
             self.assertEqual(entry["sha256"], hashlib.sha256(blob).hexdigest())
             m0 = FAKE.src(MI, f"{key}:0")
             self.assertNotIn(SECRET2, m0["text"])
-            self.assertEqual(m0["redact_version"], "r2")
+            self.assertEqual(m0["redact_version"], "r3")
             self.assertEqual(m0["embedding_status"], "pending")  # re-embedded next run
             self.assertEqual(FAKE.src(MI, f"{key}:1")["embedding_status"], "done")
             # A second run finds nothing to do.
             again = self.run_maint()
             self.assertEqual(again["remasked_sessions"], 0)
 
+    def test_r1_session_is_raised_to_r2(self):
+        """A token r1 missed beside Japanese text is masked where it is stored."""
+        token = "ghp_" + "A" * 36
+        text = f"トークンは{token}です"
+        key = make_session(8, updated_days=1, version="r1", blob=text,
+                           lines=[{"type": "user", "message": {"content": text}}])
+        FAKE.put(MI, f"{key}:0", {**FAKE.src(MI, f"{key}:0"), "text": text})
+        self._key_file()
+        out = self.run_maint()
+        self.assertEqual((out["status"], out["remasked_sessions"], out["remasked_objects"]), ("ok", 1, 2), out)
+        self.assertEqual(FAKE.src(SI, key)["redact_version"], "r2")
+        self.assertRegex(FAKE.src(MI, f"{key}:0")["text"], r"^トークンは\[REDACTED:github-token:[0-9a-f]{8}\]です$")
+        for name, raw in BACKEND.objects.items():
+            self.assertNotIn(token.encode(), arc.decompress(raw), name)
+
     def test_missing_key_skips(self):
         key = self._session()
-        with FakeR2():
+        with FakeR3():
             out = self.run_maint()
         self.assertEqual(out["status"], "errors")
         self.assertEqual(out["remask_skipped"], 1)
-        self.assertEqual(FAKE.src(SI, key)["redact_version"], "r1")
+        self.assertEqual(FAKE.src(SI, key)["redact_version"], "r2")
 
     def test_tampered_chunk_is_left_alone(self):
         key = self._session()
         self._key_file()
         name = arc.object_name("pro-dev", key, generation=0, offset=0)
         BACKEND.objects[name] = arc.compress(b'{"forged":1}\n')
-        with FakeR2():
+        with FakeR3():
             out = self.run_maint()
         self.assertEqual(out["remasked_sessions"], 0)
-        self.assertEqual(FAKE.src(SI, key)["redact_version"], "r1")
+        self.assertEqual(FAKE.src(SI, key)["redact_version"], "r2")
         self.assertEqual(arc.decompress(BACKEND.objects[name]), b'{"forged":1}\n')
 
 
@@ -491,7 +506,7 @@ class RemaskRollback(Base):
     _session = Remask._session
 
     def _assert_restored(self, key, before):
-        self.assertEqual(FAKE.src(SI, key)["redact_version"], "r1")
+        self.assertEqual(FAKE.src(SI, key)["redact_version"], "r2")
         self.assertEqual(BACKEND.objects, before)
         got = asyncio.run(sa._get_session(key))
         data = asyncio.run(sa._download_segments(*got))  # raises on a sha256 mismatch
@@ -501,7 +516,7 @@ class RemaskRollback(Base):
         key = self._session()
         self._key_file()
         before = dict(BACKEND.objects)
-        with FakeR2(), FailingES(500):
+        with FakeR3(), FailingES(500):
             out = self.run_maint()
         self.assertEqual(out["status"], "errors", out)
         self.assertEqual(out["remasked_sessions"], 0)
@@ -511,7 +526,7 @@ class RemaskRollback(Base):
         key = self._session()
         self._key_file()
         before = dict(BACKEND.objects)
-        with FakeR2(), FailingPuts({2}):
+        with FakeR3(), FailingPuts({2}):
             out = self.run_maint()
         self.assertEqual(out["status"], "errors", out)
         self.assertEqual(out["remasked_sessions"], 0)
@@ -521,7 +536,7 @@ class RemaskRollback(Base):
         key = self._session()
         self._key_file()
         before = dict(BACKEND.objects)
-        with FakeR2(), FailingES(409):
+        with FakeR3(), FailingES(409):
             out = self.run_maint()
         self.assertEqual(out["status"], "ok", out)  # retried next run, not an error
         self.assertEqual(out["remasked_sessions"], 0)
@@ -533,11 +548,11 @@ class RemaskRollback(Base):
         blob = arc.object_name("pro-dev", key, tool_result="t1.txt")
         BACKEND.objects[blob] = arc.compress(b"forged")
         before = dict(BACKEND.objects)
-        with FakeR2():
+        with FakeR3():
             out = self.run_maint()
         self.assertEqual(out["status"], "ok", out)
         self.assertEqual(out["remasked_sessions"], 0)
-        self.assertEqual(FAKE.src(SI, key)["redact_version"], "r1")
+        self.assertEqual(FAKE.src(SI, key)["redact_version"], "r2")
         self.assertEqual(BACKEND.objects, before)  # main chunk restored, blob untouched
 
     def test_failed_rollback_is_logged_and_keeps_the_original_error(self):
@@ -545,7 +560,7 @@ class RemaskRollback(Base):
         self._key_file()
         err = io.StringIO()
         # Puts 1-2 are the rewrites; every restore after that fails too.
-        with FakeR2(), FailingES(500), FailingPuts({3, 4, 5, 6}) as puts, \
+        with FakeR3(), FailingES(500), FailingPuts({3, 4, 5, 6}) as puts, \
                 contextlib.redirect_stderr(err):
             out = self.run_maint()
         self.assertEqual(out["status"], "errors", out)

@@ -4,6 +4,8 @@
 Run with the server's Python/Unicode version. --client-tree supplies the real
 ccs Shipper for line expectations (session-search 527735d or later).
 The committed vectors are data; --check replays them without regenerating them.
+session_redact_<ruleset>.jsonl is one ruleset: generation writes the current one
+(RULESET_VERSION) and replays the older ones, whose vectors never change.
 
 The pass limit is 8. The result after the last pass is returned even when it
 is not a fixed point. Rust must reproduce that return value exactly.
@@ -34,6 +36,8 @@ SEED = 20261109
 BOUNDARIES = ["", " ", "\n", "\t", "a", "Z", "0", "_", "-", ".", "+", "/", ":", "=", '"', "'", "`", ",", ";", "&", "@", "(", "\\",
               "é", "\u0301", "\u200d", "\u200c", "½", "٣", "ı", "İ", "ſ", "K", "\x1c", "\x1f", "\x85", "\xa0", "\u3000",
               "\u2028", "\u2029", "🙂", "中", "²", "‿", "\ufe0f", "٠", "Ⅰ"]
+# Letters that stand directly beside a token where the language has no spaces.
+LETTERS = "はンー鍵钥한ЯλＡ１"
 SAMPLES = {
     "aws-key": "AKIA" + "Z" * 16,
     "github-token": "ghp_" + "A" * 36,
@@ -128,7 +132,7 @@ def evaluate(sr, sc, op, value, key=KEY, kwargs=None):
             state = sc.IndexState(value["session_id"], json.loads(dumps(state.state)))
         return steps
     if op == "mask_line":
-        return line_result(LINE_ORACLE, sr, value, key)
+        return line_result(LINE_ORACLE, sr, value, key, **kwargs)
     raise ValueError("unknown operation " + op)
 
 
@@ -289,6 +293,24 @@ def rule_boundary_inputs():
             yield "limit/placeholder-json/%d/%s" % (i, op), op, dumps({"secret": value}), KEY, {}
 
 
+def beside_letter_inputs():
+    for name, sample in SAMPLES.items():
+        for i, letter in enumerate(LETTERS):
+            for side, text in (("after", letter + sample), ("before", sample + letter),
+                               ("both", letter + sample + letter)):
+                for op in ("redact_text", "detect_text"):
+                    yield "letter/%s/%d/%s/%s" % (name, i, side, op), op, text, KEY, {}
+        # An ASCII word character between the letter and the token still shields it.
+        for char in "aZ0_":
+            for side, text in (("after", LETTERS[0] + char + sample), ("before", sample + char + LETTERS[0])):
+                for op in ("redact_text", "detect_text"):
+                    yield "letter/shielded/%s/%s/%s/%s" % (name, char, side, op), op, text, KEY, {}
+    # A key may end in "-": there the Unicode boundary decides, and the ASCII one is not enough.
+    for i, after in enumerate([*BOUNDARIES, LETTERS[0]]):
+        for op in ("redact_text", "detect_text"):
+            yield "letter/google-dash/%02d/%s" % (i, op), op, "AIza" + "C" * 34 + "-" + after, KEY, {}
+
+
 def redactor_inputs(sr):
     for name, sample in SAMPLES.items():
         pairs = ((a, b) for a in BOUNDARIES for b in BOUNDARIES) if name in CROSS else (
@@ -310,6 +332,7 @@ def redactor_inputs(sr):
     yield from adversarial_inputs(sr)
     yield from pass_limit_inputs()
     yield from rule_boundary_inputs()
+    yield from beside_letter_inputs()
     for n in (sr.MAX_VALUE_CHARS - 1, sr.MAX_VALUE_CHARS, sr.MAX_VALUE_CHARS + 1):
         for op in ("redact_text", "detect_text"):
             yield "value-cap/%d/%s" % (n, op), op, "x" * n, KEY, {}
@@ -362,12 +385,12 @@ def line_oracle(source):
     return types.SimpleNamespace(**ns)
 
 
-def line_result(oracle, sr, value, key=KEY):
+def line_result(oracle, sr, value, key=KEY, version=None):
     routes, counts = [], {}
     def call(name):
         def invoke(*args):
             routes.append("text" if name == "redact_text" else "record")
-            output, hits = getattr(sr, name)(*args)
+            output, hits = getattr(sr, name)(*args, version=version or sr.RULESET_VERSION)
             counts.update(hits)
             return output, hits
         return invoke
@@ -592,6 +615,8 @@ def check(path, kind, client=None):
     if header["format"] != expected_format or header["source_blob"] != blob(source):
         raise ValueError("format/source_blob mismatch")
     if kind == "redact":
+        if header["ruleset"] not in sr.SUPPORTED_VERSIONS:
+            raise ValueError("unsupported ruleset")
         if header["client_source_blob"] != blob_bytes(header["client_source"].encode()):
             raise ValueError("client_source_blob mismatch (frozen source)")
         if client and header["client_source_blob"] != blob(client / "ccs/ingest.py"):
@@ -613,7 +638,10 @@ def check(path, kind, client=None):
             raise ValueError("duplicate vector id")
         seen.add(v["id"])
         key = bytes.fromhex(v.get("hmac_key_hex", header["hmac_key_hex"]))
-        got = evaluate(sr, sc, v["op"], v["input"], key, v.get("kwargs"))
+        kwargs = dict(v.get("kwargs") or {})
+        if kind == "redact":
+            kwargs.setdefault("version", header["ruleset"])
+        got = evaluate(sr, sc, v["op"], v["input"], key, kwargs)
         if v["op"] == "mask_line":
             tags, facts, rust_expected = rust_line_contract(LINE_ORACLE, v["input"], got)
             if (tags != v["compat"] or facts != v["raw_facts"]
@@ -627,6 +655,32 @@ def check(path, kind, client=None):
             print("FAIL mismatch " + v["id"], file=sys.stderr)
     print("---- pass=%d fail=%d" % (len(lines) - len(failures), len(failures)))
     return 1 if failures else 0
+
+
+def corpora(kind):
+    """Every committed corpus of one kind, the current ruleset's among them."""
+    if kind == "codex":
+        return [HERE / "session_codex_v1.jsonl"]
+    current = HERE / ("session_redact_%s.jsonl" % module("_conformance_redact", SERVER / "session_redact.py").RULESET_VERSION)
+    if not current.is_file():
+        raise ValueError(current.name + " is missing")
+    return sorted(HERE.glob("session_redact_r*.jsonl"))
+
+
+def restamp(path):
+    """Let an older ruleset's corpus follow session_redact.py: every vector is
+    replayed first, and only source_blob in the header is written."""
+    head, body = path.read_bytes().split(b"\n", 1)
+    header = json.loads(head)
+    header["source_blob"] = blob(SERVER / "session_redact.py")
+    data = dumps(header).encode() + b"\n" + body
+    with tempfile.TemporaryDirectory(prefix="ccs-restamp-") as tmp:
+        changed = Path(tmp) / path.name
+        changed.write_bytes(data)
+        if check(changed, "redact"):
+            raise ValueError(path.name + ": an older ruleset masks differently now")
+    path.write_bytes(data)
+    print("RESTAMPED " + path.name)
 
 
 def negative_control(path, kind, client=None):
@@ -674,12 +728,12 @@ def main():
     parser.add_argument("--no-n8", action="store_true", help="internal negative-control child only")
     args = parser.parse_args()
     if args.check:
-        filename = "session_redact_r1.jsonl" if args.check == "redact" else "session_codex_v1.jsonl"
-        path = args.corpus or HERE / filename
-        result = check(path, args.check, args.client_tree)
-        if result == 0 and not args.no_n8:
-            negative_control(path, args.check, args.client_tree)
-        return result
+        for path in [args.corpus] if args.corpus else corpora(args.check):
+            if check(path, args.check, args.client_tree):
+                return 1
+            if not args.no_n8:
+                negative_control(path, args.check, args.client_tree)
+        return 0
     if not args.client_tree:
         parser.error("generation requires --client-tree pointing to the real ccs sources")
     sr = module("_conformance_redact", SERVER / "session_redact.py")
@@ -693,11 +747,15 @@ def main():
             v["kwargs"] = kwargs
         vectors.append(v)
     vectors.extend(line_vectors(args.client_tree.resolve(), sr))
-    write_corpus(HERE / "session_redact_r1.jsonl", "ccs-redact-conformance/1", "r1",
+    current = HERE / ("session_redact_%s.jsonl" % sr.RULESET_VERSION)
+    write_corpus(current, "ccs-redact-conformance/1", sr.RULESET_VERSION,
                  SERVER / "session_redact.py", vectors, 8000,
                  {"client_source_blob": blob(args.client_tree / "ccs/ingest.py"),
                   "client_source": (args.client_tree / "ccs/ingest.py").read_text(),
                   "server_parser_sha256": parser_contract()[1]})
+    for path in corpora("redact"):
+        if path != current:
+            restamp(path)
     write_corpus(HERE / "session_codex_v1.jsonl", "ccs-codex-conformance/1", "v1",
                  SERVER / "session_codex.py", codex_vectors(sc), 100)
     return 0

@@ -2196,7 +2196,7 @@ class TestVerifySessions(unittest.TestCase):
                             "jsonl_path": str(main_f),
                             "archived": True,
                             "archive_complete": True,
-                            "redact_version": "r1",
+                            "redact_version": "r2",
                             "archive_chunks": [
                                 {"generation": 0, "offset": 0, "end_offset": st.st_size},
                                 {"name": "t1.txt", "sha256": "0" * 64, "bytes": len(raw_content)},
@@ -2470,7 +2470,7 @@ class TestVerifySessions(unittest.TestCase):
                     "jsonl_path": str(ok_main),
                     "archived": True,
                     "archive_complete": True,
-                    "redact_version": "r1",
+                    "redact_version": "r2",
                     "unreadable": False,
                     "archive_chunks": [
                         {"generation": 0, "offset": 0, "end_offset": ok_st.st_size},
